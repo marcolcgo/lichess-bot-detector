@@ -19,9 +19,11 @@ Predict whether a chess move was played by a human or an engine while conditioni
 
 ## Repository Layout
 
+Data is stored **solely locally** and is not committed to Git, which is why `data/raw/` and `data/processed/` are listed in [`.gitignore`](.gitignore).
+
 ```text
-data/raw/         # Read-only raw datasets (gitignored)
-data/processed/   # Derived datasets (gitignored)
+data/raw/         # Read-only raw datasets (local only, gitignored)
+data/processed/   # Derived datasets (local only, gitignored)
 models/           # Saved model artifacts (gitignored)
 notebooks/        # Exploration and plots
 src/              # Reusable data, feature, training, and evaluation modules
