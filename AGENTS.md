@@ -3,7 +3,7 @@
 ## Engineering & Reproducibility
 - Keep all dependencies in requirements.txt and ask before installing new packages.
 - Put reusable data loading, feature engineering, training, and evaluation logic in src/ as small functions; keep notebooks/ for exploration and plots.
-- Treat data/raw/ as read-only; never overwrite raw files in place.
+- Treat data/raw/ as read-only; never overwrite raw files in place. Keep data files strictly local (never commit raw or processed data; keep them in .gitignore).
 - Add or update pytest checks in tests/ when changing data processing or pipelines.
 
 ## ML Rigor & Baselines
@@ -17,4 +17,4 @@
 - Before modeling, note: (1) the domain-specific feature or framing, (2) leakage risks, and (3) how errors/failure modes will be inspected.
 
 ## Misc.
-- Include brief inline comments explaining non-obvious ML logic (e.g., leakage checks, split rationale, feature math).
+- Include brief, beginner-friendly inline comments explaining both ML logic (e.g., leakage checks, split rationale, baselines, feature math) and key code functionality (in scripts, pipelines, and tests).
