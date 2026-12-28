@@ -15,3 +15,6 @@
 ## Avoiding Generic Wrappers
 - Avoid thin API wrappers or copy-pasted tutorial scripts.
 - Before modeling, note: (1) the domain-specific feature or framing, (2) leakage risks, and (3) how errors/failure modes will be inspected.
+
+## Misc.
+- Include brief inline comments explaining non-obvious ML logic (e.g., leakage checks, split rationale, feature math).
