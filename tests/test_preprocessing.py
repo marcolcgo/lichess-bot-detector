@@ -18,6 +18,7 @@ from src.preprocessing import (  # noqa: E402
     parse_eval_cp,
     parse_time_control,
     sample_train_games,
+    sample_train_games_elo_matched,
     split_by_game_id,
 )
 
@@ -148,3 +149,47 @@ def test_sample_train_games_keeps_all_bot_games():
     assert len(game_counts) == 12
     assert (game_counts == 3).all()
     assert {"g0", "g1"}.issubset(set(sampled["game_id"]))
+
+
+def test_sample_train_games_elo_matched_balances_by_bin():
+    rows = []
+    # 1 BOT game in 2500+ (white=BOT at 2600, black=human at 2100 -> bot Elo is 2600).
+    for ply in range(1, 5):
+        is_white = ply % 2 == 1
+        rows.append({
+            "game_id": "bot_high",
+            "ply": ply,
+            "player_elo": 2600.0 if is_white else 2100.0,
+            "is_bot": int(is_white),
+        })
+    # 100 low-Elo human games (<1500) that should NOT be sampled (no BOT games in that bin).
+    for g in range(100):
+        for ply in range(1, 5):
+            rows.append({
+                "game_id": f"hum_low_{g}",
+                "ply": ply,
+                "player_elo": 1200.0,
+                "is_bot": 0,
+            })
+    # 3 high-Elo human games (2500+); fewer than ratio=5, so all 3 should be kept.
+    for g in range(3):
+        for ply in range(1, 5):
+            rows.append({
+                "game_id": f"hum_high_{g}",
+                "ply": ply,
+                "player_elo": 2550.0,
+                "is_bot": 0,
+            })
+    train_df = pd.DataFrame(rows)
+
+    sampled = sample_train_games_elo_matched(
+        train_df,
+        human_to_bot_ratio=5.0,
+        elo_bins=(0, 1500, 2000, 2500, 4000),
+        random_state=42,
+    )
+    kept_ids = set(sampled["game_id"])
+
+    # Whole games only: BOT game + all 3 available 2500+ human games, zero <1500 games.
+    assert kept_ids == {"bot_high", "hum_high_0", "hum_high_1", "hum_high_2"}
+    assert (sampled.groupby("game_id").size() == 4).all()

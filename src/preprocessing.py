@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 import re
 
@@ -273,4 +274,66 @@ def sample_train_games(
     n_human_keep = min(len(human_game_ids), int(round(len(bot_game_ids) * human_to_bot_ratio)))
     sampled_human_ids = rng.choice(human_game_ids, size=n_human_keep, replace=False)
     keep_ids = set(bot_game_ids) | set(sampled_human_ids)
+    return train_df[train_df[group_col].isin(keep_ids)].reset_index(drop=True)
+
+
+def sample_train_games_elo_matched(
+    train_df: pd.DataFrame,
+    human_to_bot_ratio: float = 10.0,
+    elo_bins: Sequence[float] = (0, 1500, 2000, 2500, 4000),
+    target_col: str = "is_bot",
+    elo_col: str = "player_elo",
+    group_col: str = "game_id",
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Elo-matched training-only downsample to reduce rating-shortcut false positives.
+
+    Unlike ``sample_train_games``, which draws human games uniformly across all
+    ratings, this helper bins games by Elo and samples up to
+    ``human_to_bot_ratio * n_bot_in_bin`` human games from the *same* Elo band
+    (without replacement). If a high-Elo bin has fewer human games than the
+    target, all available human games in that bin are kept.
+
+    Game-level Elo is computed as the mean ``elo_col`` of BOT plies for BOT
+    games (so we match against the bot's own strength) and the mean ``elo_col``
+    across all plies for human-only games.
+
+    Apply ONLY to the training split after ``split_by_game_id`` so validation
+    and test sets keep their natural class and Elo distributions.
+    """
+    if len(elo_bins) < 2:
+        raise ValueError("elo_bins must contain at least two bin edges.")
+
+    rng = np.random.default_rng(random_state)
+
+    game_has_bot = train_df.groupby(group_col)[target_col].max()
+    bot_game_ids = game_has_bot[game_has_bot == 1].index
+    human_game_ids = game_has_bot[game_has_bot == 0].index
+
+    if len(bot_game_ids) == 0 or len(human_game_ids) == 0:
+        return train_df.copy()
+
+    # Keep all BOT games intact; bin them by the BOT side's average Elo.
+    bot_rows = train_df[train_df[target_col] == 1]
+    bot_game_elo = bot_rows.groupby(group_col)[elo_col].mean()
+    bot_game_bins = pd.cut(bot_game_elo, bins=elo_bins)
+
+    # Bin human-only games by their average player Elo across both sides.
+    human_rows = train_df[train_df[group_col].isin(human_game_ids)]
+    human_game_elo = human_rows.groupby(group_col)[elo_col].mean()
+    human_game_bins = pd.cut(human_game_elo, bins=elo_bins)
+
+    keep_ids: set = set(bot_game_ids)
+    # Match human game count to BOT game count inside each Elo band.
+    for elo_bin in bot_game_bins.cat.categories:
+        n_bot = int((bot_game_bins == elo_bin).sum())
+        if n_bot == 0:
+            continue
+        eligible_humans = human_game_bins[human_game_bins == elo_bin].index.to_numpy()
+        if len(eligible_humans) == 0:
+            continue
+        n_keep = min(len(eligible_humans), int(round(n_bot * human_to_bot_ratio)))
+        sampled_humans = rng.choice(eligible_humans, size=n_keep, replace=False)
+        keep_ids.update(sampled_humans)
+
     return train_df[train_df[group_col].isin(keep_ids)].reset_index(drop=True)
