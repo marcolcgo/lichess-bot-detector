@@ -25,8 +25,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score
+from sklearn.metrics import average_precision_score, brier_score_loss, f1_score, precision_score, recall_score
 
+from src.v2_features import (
+    EloBandIPRNormalizer,
+    _fmt_num,
+    annotate_move_eval_signals,
+    select_anomalous_moves,
+)
 from src.v2_robustness import compute_recall_at_max_fpr
 
 
@@ -171,6 +177,87 @@ def tune_rollup_threshold_at_2500_fpr(
     val_fpr = float((s_all[hum_ref_mask] >= thr).mean())
     val_rec = float((s_all[y_all == 1] >= thr).mean())
     return thr, val_fpr, val_rec
+
+
+def tune_rollup_damping_on_val(
+    val_scored_df: pd.DataFrame,
+    prior_prob: float,
+    alpha_grid: Sequence[float] = (0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 1.00),
+    n_values: Sequence[int] = (3, 5, 10),
+    target_2500_fpr: float = 0.01,
+    score_col: str = "bot_score",
+    exclude_mimic_bots: bool = False,
+) -> tuple[float, pd.DataFrame]:
+    """Tune the log-odds damping factor ``alpha`` strictly on ``val`` unseen accounts.
+
+    Why damping matters:
+    - Under naive independence (``alpha = 1.0``), a fast human with correlated style
+      quirks across 5-10 games can compound moderate single-game log-odds into a
+      near-1.0 false positive.
+    - Damping (``0.3 <= alpha <= 1.0``) scales the per-game log-odds increment
+      ``L_acct = ell_0 + alpha * sum(ell_i - ell_0)``, preventing correlated human
+      quirks from saturating while allowing genuine BOT evidence to accumulate.
+
+    Selection strictly uses ``val`` accounts (never touching ``test``), balancing
+    mean PR-AUC, mean BOT recall @ <= ``target_2500_fpr`` on 2500+ humans, and
+    multi-game probability calibration (Brier score at max N).
+    """
+    val_sub = _filter_mimic_bots(val_scored_df, exclude_mimic_bots)
+    eval_ns = tuple(int(n) for n in n_values)
+    max_n = max(eval_ns)
+
+    rows: list[dict[str, Any]] = []
+    for alpha in alpha_grid:
+        a = float(alpha)
+        pr_list: list[float] = []
+        rec_list: list[float] = []
+        brier_max_n = float("nan")
+        max_2500_hum_prob = float("nan")
+        mean_bot_prob = float("nan")
+
+        for n in eval_ns:
+            va_acct = aggregate_account_scores(
+                val_sub, prior_prob=prior_prob, score_col=score_col, max_games=n, damping=a
+            )
+            yv = va_acct["true_is_bot"].to_numpy(dtype=int)
+            sp = va_acct["account_prob"].to_numpy(dtype=float)
+            pr = float(average_precision_score(yv, sp)) if len(np.unique(yv)) == 2 else float("nan")
+            _, _, v_rec = tune_rollup_threshold_at_2500_fpr(va_acct, target_fpr=target_2500_fpr)
+            if np.isfinite(pr):
+                pr_list.append(pr)
+            rec_list.append(v_rec)
+
+            if n == max_n:
+                brier_max_n = float(brier_score_loss(yv, sp))
+                h25 = (va_acct["primary_elo_band"].astype(str) == "2500+") & (va_acct["true_is_bot"] == 0)
+                if h25.any():
+                    max_2500_hum_prob = float(va_acct.loc[h25, "account_prob"].max())
+                if (yv == 1).any():
+                    mean_bot_prob = float(sp[yv == 1].mean())
+
+        mean_pr = float(np.mean(pr_list)) if pr_list else 0.0
+        mean_rec = float(np.mean(rec_list)) if rec_list else 0.0
+        # Composite validation score: prioritize ranking + <=1% 2500+ FPR recall, reward calibrated Brier.
+        sel_score = 0.50 * mean_pr + 0.35 * mean_rec - 0.15 * (brier_max_n if np.isfinite(brier_max_n) else 0.0)
+        rows.append(
+            {
+                "alpha": round(a, 2),
+                "val_mean_pr_auc": round(mean_pr, 4),
+                "val_mean_rec@1%_2500_fpr": round(mean_rec, 4),
+                f"val_brier_n{max_n}": round(brier_max_n, 4) if np.isfinite(brier_max_n) else float("nan"),
+                f"val_2500_max_hum_prob_n{max_n}": round(max_2500_hum_prob, 4) if np.isfinite(max_2500_hum_prob) else float("nan"),
+                f"val_bot_mean_prob_n{max_n}": round(mean_bot_prob, 4) if np.isfinite(mean_bot_prob) else float("nan"),
+                "selection_score": round(sel_score, 4),
+            }
+        )
+
+    sweep_df = (
+        pd.DataFrame(rows)
+        .sort_values(["selection_score", f"val_brier_n{max_n}", "alpha"], ascending=[False, True, True])
+        .reset_index(drop=True)
+    )
+    best_alpha = float(sweep_df.iloc[0]["alpha"])
+    return best_alpha, sweep_df
 
 
 def _filter_mimic_bots(df: pd.DataFrame, exclude_mimic_bots: bool) -> pd.DataFrame:
@@ -533,3 +620,156 @@ def render_rollup_svg_charts(
 
     svg.append("</svg>")
     return "\n".join(svg)
+
+
+def format_account_report(
+    username: str,
+    user_pg_df: pd.DataFrame,
+    moves_df: pd.DataFrame,
+    prior_prob: float,
+    damping_alpha: float,
+    account_threshold: float,
+    ipr_normalizer: EloBandIPRNormalizer,
+    timing_ref: dict[str, dict[str, float]],
+    inv_complexity_normalizer: EloBandIPRNormalizer | None = None,
+    score_col: str = "bot_score",
+    max_games: int = 10,
+    top_k_moves: int = 3,
+) -> str:
+    """Render a UI-ready multi-game account diagnostic report for one ``player_username``.
+
+    Summarizes:
+    - Damped Bayesian log-odds rollup across up to ``max_games`` games.
+    - Per-game screening scores & key indicators.
+    - All three standout signals (Timing + Elo-Normalized Inverse-Complexity, IPR Move
+      Quality z-scores, and Live Maia Human-vs-Engine Divergence) aggregated across games.
+    - Top ``top_k_moves`` most anomalous post-opening moves from the highest-scoring game.
+    """
+    sub = user_pg_df[user_pg_df["player_username"] == username].copy()
+    if sub.empty:
+        return f"No games found for account '{username}'."
+
+    if "game_id" in sub.columns:
+        sub = sub.sort_values(["game_id"] + (["color"] if "color" in sub.columns else []))
+    sub = sub.iloc[:max_games].reset_index(drop=True)
+
+    acct_df = aggregate_account_scores(
+        sub,
+        prior_prob=prior_prob,
+        score_col=score_col,
+        max_games=max_games,
+        damping=damping_alpha,
+    )
+    acct = acct_df.iloc[0]
+    acct_prob = float(acct["account_prob"])
+    acct_lo = float(acct["account_log_odds"])
+    n_used = int(acct["n_games_used"])
+    band = str(acct.get("primary_elo_band", "unknown"))
+    status = "FLAGGED FOR REVIEW" if acct_prob >= account_threshold else "BELOW THRESHOLD"
+
+    lines: list[str] = [
+        "=" * 82,
+        f"v2.5 ACCOUNT-LEVEL DIAGNOSTIC REPORT | {username}",
+        "=" * 82,
+        f"Primary Elo Band : {band} | Games analyzed: {n_used} (cap N={max_games})",
+        f"Damped Rollup    : P_acct={acct_prob:.4f} (log-odds={acct_lo:+.2f}, alpha={damping_alpha:.2f}, prior={prior_prob:.4f})",
+        f"Decision         : vs. threshold {account_threshold:.4f}  -->  [{status}]",
+    ]
+    if "true_is_bot" in acct:
+        mimic_tag = " [human-mimicry BOT]" if bool(acct.get("is_human_mimic_bot", False)) else ""
+        gt_str = f"BOT (1){mimic_tag}" if int(acct["true_is_bot"]) == 1 else "Human (0)"
+        lines.append(f"Ground truth     : {gt_str}")
+
+    # Transform IPR and Inverse-Complexity z-scores for the account's games.
+    ipr_z = ipr_normalizer.transform(sub)
+    inv_z = inv_complexity_normalizer.transform(sub) if inv_complexity_normalizer is not None else pd.DataFrame(index=sub.index)
+
+    # Signal 1 summary.
+    b_tref = timing_ref.get(band, timing_ref.get("__global__", {}))
+    lines.extend(["", "Signal 1 — Timing Cadence & Elo-Normalized Inverse-Complexity (Account Mean)", "-" * 82])
+    for col, label, fmt in (
+        ("think_time_entropy", "Think-time entropy (bits)", ".2f"),
+        ("think_time_lag1_autocorr", "Lag-1 autocorrelation", ".3f"),
+        ("complexity_time_corr", "Complexity-time corr (rho)", ".3f"),
+        ("frac_moves_under_1s", "Fraction < 1s", ".3f"),
+    ):
+        val = float(sub[col].mean()) if col in sub.columns and sub[col].notna().any() else float("nan")
+        ref_v = b_tref.get(col, float("nan"))
+        lines.append(f"  {label:<32}: {_fmt_num(val, fmt):>8}   (human {band} med: {_fmt_num(ref_v, fmt):>8})")
+    for raw_c, z_c, label in (
+        ("frac_sharp_crit_under_2s", "frac_sharp_crit_under_2s_z", "Sharp/crit <2s frac (Elo z)"),
+        ("trivial_vs_crit_time_ratio", "trivial_vs_crit_time_ratio_z", "Trivial/crit time ratio (Elo z)"),
+    ):
+        r_val = float(sub[raw_c].mean()) if raw_c in sub.columns and sub[raw_c].notna().any() else float("nan")
+        z_val = float(inv_z[z_c].mean()) if z_c in inv_z.columns and inv_z[z_c].notna().any() else float("nan")
+        lines.append(f"  {label:<32}: {_fmt_num(r_val, '.3f'):>8}  z={_fmt_num(z_val, '+.2f'):>6}")
+
+    # Signal 2 summary.
+    lines.extend(["", "Signal 2 — IPR Move Quality (Account Mean vs. Train Human Elo Band)", "-" * 82])
+    for raw_c, z_c, label, fmt in (
+        ("cpl_mean", "cpl_mean_z", "Overall CPL mean (cp)", ".1f"),
+        ("crit_cpl_mean", "crit_cpl_mean_z", "Critical CPL mean (cp)", ".1f"),
+        ("crit_frac_cpl_le_10", "crit_frac_cpl_le_10_z", "Critical near-exact (<=10cp)", ".3f"),
+    ):
+        r_val = float(sub[raw_c].mean()) if raw_c in sub.columns and sub[raw_c].notna().any() else float("nan")
+        z_val = float(ipr_z[z_c].mean()) if z_c in ipr_z.columns and ipr_z[z_c].notna().any() else float("nan")
+        lines.append(f"  {label:<32}: {_fmt_num(r_val, fmt):>8}  z={_fmt_num(z_val, '+.2f'):>6}")
+
+    # Signal 3 summary.
+    lines.extend(["", "Signal 3 — Live Maia Human-vs-Engine Divergence (Top-5 Critical Moves)", "-" * 82])
+    m_prob = float(sub["maia_mean_prob"].mean()) if "maia_mean_prob" in sub.columns and sub["maia_mean_prob"].notna().any() else float("nan")
+    m_rate = float(sub["maia_inhuman_rate"].mean()) if "maia_inhuman_rate" in sub.columns and sub["maia_inhuman_rate"].notna().any() else float("nan")
+    m_cnt = float(sub["maia_inhuman_count"].sum()) if "maia_inhuman_count" in sub.columns and sub["maia_inhuman_count"].notna().any() else 0.0
+    m_tot = int(sub["n_maia_scored"].sum()) if "n_maia_scored" in sub.columns else 0
+    lines.append(f"  Mean Maia human probability     : {_fmt_num(m_prob, '.3f'):>8}   (scored {m_tot} critical moves)")
+    lines.append(f"  Inhuman rate (P<0.10 & CPL<=10) : {_fmt_num(m_rate, '.3f'):>8}   ({int(round(m_cnt))}/{m_tot} moves)")
+
+    # Per-game breakdown sorted by single-game score.
+    lines.extend(["", "Per-Game Screening Breakdown (sorted by single-game score)", "-" * 82])
+    lines.append("  game_id    color   score   entropy  crit_cpl_z  maia_p  inhuman_r")
+    sub_view = sub.copy()
+    sub_view["_crit_z"] = ipr_z["crit_cpl_mean_z"].to_numpy() if "crit_cpl_mean_z" in ipr_z.columns else np.nan
+    sub_sorted = sub_view.sort_values(score_col, ascending=False)
+    for _, g in sub_sorted.iterrows():
+        lines.append(
+            f"  {str(g['game_id']):<10} {str(g.get('color', '')):<6}  "
+            f"{_fmt_num(g[score_col], '.4f'):>6}  "
+            f"{_fmt_num(g.get('think_time_entropy', np.nan), '.2f'):>7}  "
+            f"{_fmt_num(g['_crit_z'], '+.2f'):>10}  "
+            f"{_fmt_num(g.get('maia_mean_prob', np.nan), '.3f'):>6}  "
+            f"{_fmt_num(g.get('maia_inhuman_rate', np.nan), '.3f'):>9}"
+        )
+
+    # Top anomalous moves from the highest-scoring game.
+    top_game = sub_sorted.iloc[0]
+    gid = str(top_game["game_id"])
+    color = str(top_game.get("color", "white"))
+    mv = moves_df[moves_df["game_id"] == gid].copy()
+    if not mv.empty:
+        if "cpl_cp" not in mv.columns or "prev_eval_delta_cp" not in mv.columns:
+            mv = annotate_move_eval_signals(mv)
+        is_w = 1 if color == "white" else 0
+        mv = mv[mv["is_white"] == is_w].copy()
+        top_moves = select_anomalous_moves(mv, top_k=top_k_moves)
+    else:
+        top_moves = pd.DataFrame()
+
+    lines.extend(["", f"Top {top_k_moves} Anomalous Moves from Highest-Scoring Game ({gid}, {color})", "-" * 82])
+    if top_moves.empty:
+        lines.append("  No post-opening moves available.")
+    else:
+        for idx, m in top_moves.iterrows():
+            ply = int(m["ply"])
+            move_no = (ply + 1) // 2
+            side_dot = "." if int(m["is_white"]) == 1 else "..."
+            uci_str = f" {m['move_uci']}" if "move_uci" in m and isinstance(m["move_uci"], str) else ""
+            crit_tag = "CRIT" if bool(m.get("is_critical", False)) else "    "
+            lines.append(
+                f"  #{idx + 1} ply {ply:>3} ({move_no}{side_dot}{uci_str}) [{crit_tag}] | "
+                f"CPL {_fmt_num(m.get('cpl_cp', np.nan), '.0f')} cp | "
+                f"t={_fmt_num(m.get('think_time_sec', np.nan), '.1f')}s | "
+                f"{m['anomaly_reason']}"
+            )
+
+    lines.append("=" * 82)
+    return "\n".join(lines)

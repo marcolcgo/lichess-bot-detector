@@ -38,17 +38,26 @@ from src.v2_features import (
     RAW_CPL_FEATURES,
     TIMING_FEATURES,
     EloBandIPRNormalizer,
+    _fmt_num,
     aggregate_v2_player_games,
+    annotate_move_eval_signals,
     fit_human_timing_reference,
+    select_anomalous_moves,
 )
 from src.v2_robustness import compute_recall_at_max_fpr, get_default_xgb_tuning_grid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Signature Feature 1: Inverse-Complexity Timing (computed strictly after ply > 10).
+# Signature Feature 1: Inverse-Complexity Timing (raw columns computed after ply > 10,
+# then converted into train-only Elo-band human z-scores inside ColumnTransformer so fast
+# 2500+ blitz humans are compared against 2500+ humans rather than penalized globally).
 INVERSE_COMPLEXITY_TIMING_FEATURES: tuple[str, ...] = (
     "frac_sharp_crit_under_2s",
     "trivial_vs_crit_time_ratio",
+)
+INVERSE_COMPLEXITY_Z_FEATURES: tuple[str, ...] = (
+    "frac_sharp_crit_under_2s_z",
+    "trivial_vs_crit_time_ratio_z",
 )
 
 # Signature Feature 2: Maia Human-vs-Engine Divergence (top-5 highest-leverage critical moves).
@@ -58,8 +67,8 @@ MAIA_DIVERGENCE_FEATURES: tuple[str, ...] = (
     "maia_inhuman_rate",
 )
 
-# Full v2.5 feature sets (30 total: 13 v2 timing + 2 inv-complexity + 12 IPR z + 3 Maia).
-V25_TIMING_FEATURES: tuple[str, ...] = TIMING_FEATURES + INVERSE_COMPLEXITY_TIMING_FEATURES
+# Full v2.5 feature sets (30 total: 13 v2 timing + 2 Elo-normalized inv-complexity z + 12 IPR z + 3 Maia).
+V25_TIMING_FEATURES: tuple[str, ...] = TIMING_FEATURES + INVERSE_COMPLEXITY_Z_FEATURES
 V25_COMBINED_FEATURES: tuple[str, ...] = (
     V25_TIMING_FEATURES + IPR_Z_FEATURES + MAIA_DIVERGENCE_FEATURES
 )
@@ -77,16 +86,22 @@ REQUIRED_V25_ARTIFACT_KEYS: tuple[str, ...] = (
     "artifact_version",
     "calibrated_model",
     "ipr_normalizer",
+    "inv_complexity_normalizer",
     "elo_band_baseline_stats",
     "elo_band_global_stats",
+    "inv_complexity_baseline_stats",
+    "inv_complexity_global_stats",
     "timing_reference",
+    "maia_config",
     "feature_names",
     "timing_features",
     "inverse_complexity_features",
+    "inverse_complexity_z_features",
     "raw_cpl_features",
     "ipr_z_features",
     "maia_features",
     "prior_bot_rate",
+    "damping_alpha",
     "single_game_threshold",
     "account_rollup_thresholds",
     "threshold",
@@ -595,6 +610,48 @@ class MaiaDivergenceScorer:
             self._cache[cache_key] = prob
         return prob
 
+    def _warm_cache_batched_onnx(
+        self,
+        pending: list[tuple[str, str, str]],
+        batch_size: int = 64,
+    ) -> None:
+        """Batch-score uncached `(fen_before, move_uci, model_name)` triples via ONNXRuntime."""
+        if not pending or self.policy_fn is not None:
+            return
+
+        # Deduplicate while grouping by model_name so each ONNX session runs in batches.
+        by_model: dict[str, list[tuple[str, str]]] = {}
+        seen: set[tuple[str, str, str]] = set()
+        for fen, uci, model_name in pending:
+            key = (fen, uci, model_name)
+            if key in self._cache or key in seen:
+                continue
+            seen.add(key)
+            by_model.setdefault(model_name, []).append((fen, uci))
+
+        for model_name, items in by_model.items():
+            sess = self._get_session(model_name)
+            if sess is None:
+                continue
+            input_name = sess.get_inputs()[0].name
+            # Group by unique FEN so identical positions aren't evaluated twice.
+            fen_to_ucis: dict[str, list[str]] = {}
+            for fen, uci in items:
+                fen_to_ucis.setdefault(fen, []).append(uci)
+            unique_fens = list(fen_to_ucis.keys())
+
+            for start in range(0, len(unique_fens), batch_size):
+                chunk_fens = unique_fens[start : start + batch_size]
+                boards = [chess.Board(f) for f in chunk_fens]
+                batch_planes = np.concatenate([encode_fen_to_lc0_planes(b) for b in boards], axis=0)
+                logits_batch = sess.run(None, {input_name: batch_planes})[0]
+                for fen, board, logits in zip(chunk_fens, boards, logits_batch):
+                    dist = softmax_legal_policy(logits, board)
+                    for uci in fen_to_ucis[fen]:
+                        self.cache_misses += 1
+                        if uci in dist:
+                            self._cache[(fen, uci, model_name)] = float(np.clip(dist[uci], 0.0, 1.0))
+
     def score_player_games(
         self,
         moves_df: pd.DataFrame,
@@ -658,6 +715,17 @@ class MaiaDivergenceScorer:
                 "cache_hits": self.cache_hits,
                 "cache_misses": self.cache_misses,
             }
+
+        # Warm the cache in fast ONNX batches before aggregating per player-game.
+        if self.policy_fn is None:
+            pending: list[tuple[str, str, str]] = []
+            for m in top_crit.itertuples(index=False):
+                fen = getattr(m, "fen_before", None)
+                uci = getattr(m, "move_uci", None)
+                if isinstance(fen, str) and isinstance(uci, str) and fen and uci:
+                    band = str(getattr(m, "elo_band", "unknown"))
+                    pending.append((fen, uci, self._model_name_for_band(band)))
+            self._warm_cache_batched_onnx(pending, batch_size=64)
 
         rows: list[dict[str, Any]] = []
         total_scored = 0
@@ -776,9 +844,26 @@ def aggregate_v25_player_games(
 
 
 def build_v25_preprocessor(include_maia: bool = True) -> ColumnTransformer:
-    """Build leakage-safe ``ColumnTransformer`` for v2.5 (zero imputation, pandas output)."""
+    """Build leakage-safe ``ColumnTransformer`` for v2.5 (zero imputation, pandas output).
+
+    Signal 1: 13 proven timing features + 2 train-only Elo-band human z-scores for
+              inverse-complexity timing (`frac_sharp_crit_under_2s_z`,
+              `trivial_vs_crit_time_ratio_z`) so fast 2500+ blitz humans are normalized
+              against their own rating band rather than penalized globally.
+    Signal 2: 12 train-only Elo-band human IPR z-scores (overall + critical CPL).
+    Signal 3: 3 Maia human-vs-engine divergence features (top-5 critical moves).
+    """
     transformers: list[tuple[str, Any, list[str]]] = [
-        ("timing", "passthrough", list(V25_TIMING_FEATURES)),
+        ("timing", "passthrough", list(TIMING_FEATURES)),
+        (
+            "inv_complexity_z",
+            EloBandIPRNormalizer(
+                cols=INVERSE_COMPLEXITY_TIMING_FEATURES,
+                elo_band_col="elo_band",
+                human_only=True,
+            ),
+            ["elo_band"] + list(INVERSE_COMPLEXITY_TIMING_FEATURES),
+        ),
         (
             "ipr",
             EloBandIPRNormalizer(cols=RAW_CPL_FEATURES, elo_band_col="elo_band", human_only=True),
@@ -923,7 +1008,9 @@ def fit_uncalibrated_and_calibrated_v25(
     calibrated_model.fit(train_pg_df, y_train)
 
     fitted_pipeline = calibrated_model.calibrated_classifiers_[0].estimator
-    ipr_normalizer = fitted_pipeline.named_steps["preprocess"].named_transformers_["ipr"]
+    preprocess = fitted_pipeline.named_steps["preprocess"]
+    ipr_normalizer = preprocess.named_transformers_["ipr"]
+    inv_complexity_normalizer = preprocess.named_transformers_["inv_complexity_z"]
     timing_ref = fit_human_timing_reference(train_pg_df)
 
     return {
@@ -931,6 +1018,7 @@ def fit_uncalibrated_and_calibrated_v25(
         "calibrated_model": calibrated_model,
         "fitted_pipeline": fitted_pipeline,
         "ipr_normalizer": ipr_normalizer,
+        "inv_complexity_normalizer": inv_complexity_normalizer,
         "timing_ref": timing_ref,
         "prior_bot_rate": prior_bot_rate,
         "scale_pos_weight": float(scale_pos_weight),
@@ -943,15 +1031,18 @@ def save_v25_detector_artifact(
     output_path: Path | str,
     calibrated_model: Any,
     ipr_normalizer: EloBandIPRNormalizer,
+    inv_complexity_normalizer: EloBandIPRNormalizer,
     timing_ref: dict[str, dict[str, float]],
     prior_bot_rate: float,
     single_game_threshold: float,
     account_rollup_thresholds: dict[int, float],
     best_params: dict[str, Any],
+    damping_alpha: float = 1.0,
+    maia_config: dict[str, Any] | None = None,
     feature_names: Sequence[str] = V25_COMBINED_FEATURES,
     metadata: dict[str, Any] | None = None,
 ) -> Path:
-    """Export the calibrated v2.5 detector bundle via joblib."""
+    """Export the frozen calibrated v2.5 detector bundle via joblib."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
@@ -960,20 +1051,36 @@ def save_v25_detector_artifact(
     if leaked:
         raise ValueError(f"Format metadata found in feature_names: {leaked}")
 
+    default_maia_cfg = {
+        "elo_band_to_model": dict(MAIA_ELO_BAND_TO_MODEL),
+        "top_k_critical_moves": 5,
+        "inhuman_prob_thr": 0.10,
+        "inhuman_cpl_thr": 10.0,
+        "weights_dir": "models/maia",
+    }
+    if maia_config:
+        default_maia_cfg.update(maia_config)
+
     bundle = {
         "artifact_version": "v2.5",
         "calibrated_model": calibrated_model,
         "ipr_normalizer": ipr_normalizer,
+        "inv_complexity_normalizer": inv_complexity_normalizer,
         "elo_band_baseline_stats": ipr_normalizer.band_stats_,
         "elo_band_global_stats": ipr_normalizer.global_stats_,
+        "inv_complexity_baseline_stats": inv_complexity_normalizer.band_stats_,
+        "inv_complexity_global_stats": inv_complexity_normalizer.global_stats_,
         "timing_reference": timing_ref,
+        "maia_config": default_maia_cfg,
         "feature_names": fnames,
         "timing_features": list(V25_TIMING_FEATURES),
         "inverse_complexity_features": list(INVERSE_COMPLEXITY_TIMING_FEATURES),
+        "inverse_complexity_z_features": list(INVERSE_COMPLEXITY_Z_FEATURES),
         "raw_cpl_features": list(RAW_CPL_FEATURES),
         "ipr_z_features": list(IPR_Z_FEATURES),
         "maia_features": list(MAIA_DIVERGENCE_FEATURES),
         "prior_bot_rate": float(prior_bot_rate),
+        "damping_alpha": float(damping_alpha),
         "single_game_threshold": float(single_game_threshold),
         "account_rollup_thresholds": {int(k): float(v) for k, v in account_rollup_thresholds.items()},
         # Keep `threshold` alias for compatibility with v2 scoring helpers.
@@ -983,6 +1090,169 @@ def save_v25_detector_artifact(
     }
     joblib.dump(bundle, out)
     return out
+
+
+def format_game_report(
+    pg_row: pd.Series | dict[str, Any],
+    moves_df: pd.DataFrame,
+    score: float,
+    threshold: float,
+    ipr_normalizer: EloBandIPRNormalizer,
+    timing_ref: dict[str, dict[str, float]],
+    inv_complexity_normalizer: EloBandIPRNormalizer | None = None,
+    top_k_moves: int = 3,
+) -> str:
+    """Render a v2.5 diagnostic breakdown for one ``(game_id, color)`` player-game.
+
+    Covers all three standout signals (Timing + Elo-Normalized Inverse-Complexity,
+    IPR Move Quality, and Live Maia Human-vs-Engine Divergence) plus the top
+    ``top_k_moves`` most anomalous post-opening moves.
+    """
+    row = pd.Series(pg_row) if not isinstance(pg_row, pd.Series) else pg_row
+    game_id = str(row["game_id"])
+    color = str(row["color"])
+    band = str(row.get("elo_band", "unknown"))
+    username = str(row.get("player_username", "unknown"))
+    elo = row.get("player_elo", float("nan"))
+    n_post = int(row.get("n_moves_post_open", 0))
+    n_crit = int(row.get("n_crit_moves", 0))
+    true_label = row.get("is_bot", None)
+    status = "FLAGGED FOR REVIEW" if score >= threshold else "BELOW THRESHOLD"
+
+    lines: list[str] = [
+        "=" * 78,
+        f"v2.5 PLAYER-GAME DIAGNOSTIC REPORT | {game_id} ({color})",
+        "=" * 78,
+        f"Account        : {username} | Elo: {_fmt_num(elo, '.0f')} ({band})",
+        f"Post-open moves: {n_post} total (ply > 10) | {n_crit} critical (|eval| <= 300 cp)",
+        f"Screening score: {score:.4f} vs. threshold {threshold:.4f}  -->  [{status}]",
+    ]
+    if true_label is not None and np.isfinite(float(true_label)):
+        mimic_tag = " [human-mimicry BOT]" if bool(row.get("is_human_mimic_bot", False)) else ""
+        label_str = f"BOT (1){mimic_tag}" if int(true_label) == 1 else "Human (0)"
+        lines.append(f"Ground truth   : {label_str}")
+    lines.append("Note           : Single-game score is a screening signal; combine across games via account rollup.")
+
+    # Signal 1: Timing cadence + Elo-normalized inverse-complexity timing.
+    b_tref = timing_ref.get(band, timing_ref.get("__global__", {}))
+    lines.extend(["", "Signal 1 — Timing Cadence & Elo-Normalized Inverse-Complexity", "-" * 78])
+    for metric, label, fmt in (
+        ("think_time_entropy", "Think-time entropy (bits)", ".2f"),
+        ("think_time_lag1_autocorr", "Lag-1 autocorrelation", ".3f"),
+        ("complexity_time_corr", "Complexity-time corr (rho)", ".3f"),
+        ("think_time_median", "Median think time (s)", ".1f"),
+        ("frac_moves_under_1s", "Fraction < 1s", ".3f"),
+        ("clock_pressure_shift", "Clock-pressure shift (s)", "+.2f"),
+    ):
+        val = row.get(metric, float("nan"))
+        ref_val = b_tref.get(metric, float("nan"))
+        lines.append(
+            f"  {label:<30}: {_fmt_num(val, fmt):>8}   (human {band} med: {_fmt_num(ref_val, fmt):>8})"
+        )
+
+    inv_z_row = (
+        inv_complexity_normalizer.transform(row.to_frame().T).iloc[0]
+        if inv_complexity_normalizer is not None
+        else pd.Series(dtype=float)
+    )
+    inv_band_stats = (
+        inv_complexity_normalizer.band_stats_.get(band, inv_complexity_normalizer.global_stats_)
+        if inv_complexity_normalizer is not None
+        else {}
+    )
+    for metric, label, fmt in (
+        ("frac_sharp_crit_under_2s", "Sharp/crit <2s frac (Elo z)", ".3f"),
+        ("trivial_vs_crit_time_ratio", "Trivial/crit time ratio (Elo z)", ".3f"),
+    ):
+        val = row.get(metric, float("nan"))
+        z_val = inv_z_row.get(f"{metric}_z", float("nan"))
+        st = inv_band_stats.get(metric)
+        if st is not None:
+            lines.append(
+                f"  {label:<30}: {_fmt_num(val, fmt):>8}  z={_fmt_num(z_val, '+.2f'):>6}   "
+                f"(human {band}: {_fmt_num(st['mean'], fmt)} +/- {_fmt_num(st['std'], fmt)})"
+            )
+        else:
+            lines.append(f"  {label:<30}: {_fmt_num(val, fmt):>8}  z={_fmt_num(z_val, '+.2f'):>6}")
+
+    # Signal 2: IPR move quality z-scores.
+    band_ipr = ipr_normalizer.band_stats_.get(band, ipr_normalizer.global_stats_)
+    z_row = ipr_normalizer.transform(row.to_frame().T).iloc[0]
+    crit_z = z_row.get("crit_cpl_mean_z", float("nan"))
+    if np.isfinite(crit_z):
+        direction = "stronger (lower CPL)" if crit_z < 0 else "weaker (higher CPL)"
+        headline = f"  IPR Surprise (crit CPL mean): {crit_z:+.2f} SD  [{direction} than {band} humans]"
+    else:
+        headline = "  IPR Surprise (crit CPL mean): n/a (no finite critical-position evals)"
+
+    lines.extend(["", "Signal 2 — IPR Move Quality (vs. train human Elo-band expectation)", "-" * 78, headline])
+    for metric, label, fmt in (
+        ("cpl_mean", "Overall CPL mean (cp)", ".1f"),
+        ("cpl_median", "Overall CPL median (cp)", ".1f"),
+        ("frac_cpl_le_10", "Overall near-exact (<=10cp)", ".3f"),
+        ("crit_cpl_mean", "Critical CPL mean (cp)", ".1f"),
+        ("crit_cpl_median", "Critical CPL median (cp)", ".1f"),
+        ("crit_frac_cpl_le_10", "Critical near-exact (<=10cp)", ".3f"),
+    ):
+        val = row.get(metric, float("nan"))
+        z_val = z_row.get(f"{metric}_z", float("nan"))
+        st = band_ipr[metric]
+        lines.append(
+            f"  {label:<30}: {_fmt_num(val, fmt):>8}  z={_fmt_num(z_val, '+.2f'):>6}   "
+            f"(human {band}: {_fmt_num(st['mean'], fmt)} +/- {_fmt_num(st['std'], fmt)})"
+        )
+
+    # Signal 3: Live Maia human-vs-engine divergence (top-5 critical moves).
+    maia_model = MAIA_ELO_BAND_TO_MODEL.get(band, MAIA_ELO_BAND_TO_MODEL["unknown"])
+    n_maia = int(row.get("n_maia_scored", 0)) if np.isfinite(float(row.get("n_maia_scored", 0))) else 0
+    lines.extend(["", f"Signal 3 — Maia Human-vs-Engine Divergence (Top-5 Critical Moves | {maia_model})", "-" * 78])
+    lines.append(f"  Scored critical moves         : {n_maia:>8}")
+    lines.append(f"  Mean Maia human prob          : {_fmt_num(row.get('maia_mean_prob', float('nan')), '.3f'):>8}")
+    lines.append(
+        f"  Inhuman moves (P<0.10,CPL<=10): {_fmt_num(row.get('maia_inhuman_count', float('nan')), '.0f'):>8}   "
+        f"(rate: {_fmt_num(row.get('maia_inhuman_rate', float('nan')), '.3f')})"
+    )
+
+    # Top anomalous post-opening moves.
+    mv = moves_df[moves_df["game_id"] == game_id].copy()
+    if "color" in mv.columns:
+        mv = mv[mv["color"] == color].copy()
+    else:
+        is_w = 1 if color == "white" else 0
+        mv = mv[mv["is_white"] == is_w].copy()
+    if "cpl_cp" not in mv.columns or "prev_eval_delta_cp" not in mv.columns:
+        full_game = moves_df[moves_df["game_id"] == game_id].copy()
+        annotated_game = annotate_move_eval_signals(full_game)
+        is_w = 1 if color == "white" else 0
+        mv = annotated_game[annotated_game["is_white"] == is_w].copy()
+
+    top_moves = select_anomalous_moves(mv, top_k=top_k_moves)
+    lines.extend(["", f"Top {top_k_moves} Most Anomalous Post-Opening Moves (ply > 10)", "-" * 78])
+    if top_moves.empty:
+        lines.append("  No post-opening moves available.")
+    else:
+        for idx, m in top_moves.iterrows():
+            ply = int(m["ply"])
+            move_no = (ply + 1) // 2
+            side_dot = "." if int(m["is_white"]) == 1 else "..."
+            uci_str = f" {m['move_uci']}" if "move_uci" in m and isinstance(m["move_uci"], str) else ""
+            prev_ev = m.get("prev_eval", float("nan"))
+            curr_ev = m.get("eval_cp", float("nan"))
+            swing = m.get("eval_swing_cp", float("nan"))
+            prev_d = m.get("prev_eval_delta_cp", float("nan"))
+            cpl = m.get("cpl_cp", float("nan"))
+            tt = m.get("think_time_sec", float("nan"))
+            crit_tag = "CRIT" if bool(m.get("is_critical", False)) else "    "
+            lines.append(
+                f"  #{idx + 1} ply {ply:>3} ({move_no}{side_dot}{uci_str}) [{crit_tag}] | "
+                f"eval {_fmt_num(prev_ev, '+.2f')} -> {_fmt_num(curr_ev, '+.2f')} "
+                f"(swing {_fmt_num(swing, '+.0f')} cp) | "
+                f"CPL {_fmt_num(cpl, '.0f')} cp | t={_fmt_num(tt, '.1f')}s | prev |dEval| {_fmt_num(prev_d, '.0f')} cp"
+            )
+            lines.append(f"      reason: {m['anomaly_reason']}")
+
+    lines.append("=" * 78)
+    return "\n".join(lines)
 
 
 def load_v25_detector_artifact(path: Path | str) -> dict[str, Any]:

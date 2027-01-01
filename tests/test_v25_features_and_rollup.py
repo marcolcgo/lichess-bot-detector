@@ -16,11 +16,14 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.v2_features import FORMAT_METADATA_COLS, aggregate_v2_player_games  # noqa: E402
 from src.v25_features import (  # noqa: E402
+    INVERSE_COMPLEXITY_Z_FEATURES,
     V25_COMBINED_FEATURES,
     MaiaDivergenceScorer,
     aggregate_v25_player_games,
+    build_v25_preprocessor,
     compute_inverse_complexity_timing,
     encode_fen_to_lc0_planes,
+    format_game_report,
     load_v25_detector_artifact,
     reconstruct_fens_from_uci,
     score_v25_player_games,
@@ -32,7 +35,9 @@ from src.v25_rollup import (  # noqa: E402
     aggregate_account_scores,
     evaluate_fixed_n_panel_rollup,
     evaluate_observed_rollup_across_n,
+    format_account_report,
     render_rollup_svg_charts,
+    tune_rollup_damping_on_val,
     tune_rollup_threshold_at_2500_fpr,
 )
 
@@ -275,18 +280,86 @@ def test_account_rollup_bayesian_identity_and_evaluation():
     svg = render_rollup_svg_charts(panel_df)
     assert svg.startswith("<svg ") and svg.endswith("</svg>")
 
+    # Val-only damping sweep returns alpha in [0.3, 1.0].
+    best_alpha, alpha_df = tune_rollup_damping_on_val(
+        df, prior_prob=prior, alpha_grid=(0.3, 0.5, 0.7, 1.0), n_values=(3, 5)
+    )
+    assert 0.3 <= best_alpha <= 1.0
+    assert len(alpha_df) == 4
+
+
+def test_elo_normalized_inv_complexity_and_diagnostic_reports():
+    # Verify ColumnTransformer emits Elo-band human z-scores for inverse-complexity timing
+    # without imputing NaNs and fitting strictly on human rows (y == 0).
+    evals = [0.0] * 8 + [0.0, 1.0, 1.0, 1.05, 1.0, 0.0, 0.0, 0.0]
+    games = [
+        _make_move_game_with_uci("G1", white_user="h1", black_user="h2", elo_band="2500+", evals=evals, think_times=[1.0] * 16),
+        _make_move_game_with_uci("G2", white_user="h3", black_user="h4", elo_band="2500+", evals=evals, think_times=[2.5] * 16),
+        _make_move_game_with_uci("G3", white_user="b1", black_user="h5", white_is_bot=1, elo_band="2500+", evals=evals, think_times=[0.5] * 16),
+    ]
+    moves_df = pd.concat(games, ignore_index=True)
+    pg_df, post_moves, _ = aggregate_v25_player_games(
+        moves_df, min_ply=11, maia_scorer=MaiaDivergenceScorer(cache_path=None, policy_fn=lambda f, b: {"f1e1": 0.05})
+    )
+    ct = build_v25_preprocessor(include_maia=True)
+    X_tr = ct.fit_transform(pg_df, pg_df["is_bot"].to_numpy())
+    assert list(X_tr.columns) == list(V25_COMBINED_FEATURES)
+    for zc in INVERSE_COMPLEXITY_Z_FEATURES:
+        assert zc in X_tr.columns
+
+    ipr_norm = ct.named_transformers_["ipr"]
+    inv_norm = ct.named_transformers_["inv_complexity_z"]
+    tref = {"__global__": {"think_time_entropy": 2.0, "think_time_lag1_autocorr": 0.05, "complexity_time_corr": 0.1, "think_time_median": 2.0, "frac_moves_under_1s": 0.1, "clock_pressure_shift": -0.5}}
+
+    # Check v2.5 game report includes all three signals.
+    g_rep = format_game_report(
+        pg_row=pg_df.iloc[0],
+        moves_df=post_moves,
+        score=0.85,
+        threshold=0.60,
+        ipr_normalizer=ipr_norm,
+        timing_ref=tref,
+        inv_complexity_normalizer=inv_norm,
+        top_k_moves=2,
+    )
+    assert "Signal 1" in g_rep and "Signal 2" in g_rep and "Signal 3" in g_rep
+    assert "Sharp/crit <2s frac (Elo z)" in g_rep
+
+    # Check v2.5 account report includes all three signals and per-game breakdown.
+    pg_scored = pg_df.copy()
+    pg_scored["bot_score"] = 0.80
+    a_rep = format_account_report(
+        username="b1",
+        user_pg_df=pg_scored,
+        moves_df=post_moves,
+        prior_prob=0.10,
+        damping_alpha=0.70,
+        account_threshold=0.40,
+        ipr_normalizer=ipr_norm,
+        timing_ref=tref,
+        inv_complexity_normalizer=inv_norm,
+        max_games=5,
+        top_k_moves=2,
+    )
+    assert "v2.5 ACCOUNT-LEVEL DIAGNOSTIC REPORT | b1" in a_rep
+    assert "Signal 1" in a_rep and "Signal 2" in a_rep and "Signal 3" in a_rep
+    assert "alpha=0.70" in a_rep
+
 
 def test_exported_v25_artifact_roundtrip():
     art_path = REPO_ROOT / "models" / "v25_ipr_detector.joblib"
-    parquet_path = REPO_ROOT / "data" / "processed" / "eval_subset.parquet"
+    v25_parquet = REPO_ROOT / "data" / "processed" / "eval_subset_v25.parquet"
+    parquet_path = v25_parquet if v25_parquet.exists() else (REPO_ROOT / "data" / "processed" / "eval_subset.parquet")
     if not art_path.exists() or not parquet_path.exists():
-        pytest.skip("models/v25_ipr_detector.joblib or eval_subset.parquet not present yet.")
+        pytest.skip("models/v25_ipr_detector.joblib or eval_subset parquet not present yet.")
 
     art = load_v25_detector_artifact(art_path)
     assert art["artifact_version"] == "v2.5"
     assert art["feature_names"] == list(V25_COMBINED_FEATURES)
     assert not (set(FORMAT_METADATA_COLS) & set(art["feature_names"]))
     assert 0.0 < float(art["prior_bot_rate"]) < 1.0
+    assert 0.3 <= float(art["damping_alpha"]) <= 1.0
+    assert "inv_complexity_normalizer" in art and "maia_config" in art
     assert {1, 3, 5, 10}.issubset(set(art["account_rollup_thresholds"].keys()))
 
     raw = pd.read_parquet(parquet_path)
