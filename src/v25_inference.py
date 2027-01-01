@@ -39,7 +39,7 @@ from src.fetch_eval_games import (
     inspect_game_annotations,
     is_human_mimic_bot_username,
 )
-from src.preprocessing import expand_game_to_moves
+from src.preprocessing import expand_game_to_moves, parse_time_control
 from src.v25_features import (
     MAIA_ELO_BAND_TO_MODEL,
     MaiaDivergenceScorer,
@@ -619,6 +619,467 @@ def _maia_move_detail(
     return played_prob, top_san, top_prob
 
 
+def _format_time_control_label(tc_raw: str, tc_cat: str) -> str:
+    """Format raw PGN TimeControl (e.g., '600' or '180+2') as '10+0 Rapid' or '3+2 Blitz'."""
+    base_sec, inc_sec, parsed_cat = parse_time_control(tc_raw)
+    cat = parsed_cat if parsed_cat != "other" else (tc_cat if tc_cat and tc_cat != "other" else "")
+    cat_label = cat.title() if cat else ""
+    if np.isfinite(base_sec) and np.isfinite(inc_sec):
+        base_str = f"{int(base_sec // 60)}" if base_sec % 60 == 0 else f"{base_sec / 60.0:.1f}"
+        inc_str = f"{int(inc_sec)}" if inc_sec == int(inc_sec) else f"{inc_sec:.1f}"
+        return f"{base_str}+{inc_str} {cat_label}".strip()
+    if tc_raw and tc_raw not in {"?", "-"}:
+        return f"{tc_raw} {cat_label}".strip()
+    return cat_label or "Unknown"
+
+
+def _player_result_label(result: str, color: str) -> str:
+    """Translate PGN result header into Win / Loss / Draw for the inspected player."""
+    res = str(result or "").strip()
+    if res == "1/2-1/2":
+        return "Draw"
+    if res == "1-0":
+        return "Win" if color == "white" else "Loss"
+    if res == "0-1":
+        return "Win" if color == "black" else "Loss"
+    return "Other"
+
+
+def _ply_phase_label(ply: int) -> str:
+    """Match chess-player-friendly game phase buckets used in the clock report."""
+    if ply <= 16:
+        return "Opening"
+    if ply <= 60:
+        return "Middlegame"
+    return "Endgame"
+
+
+def _compute_positional_maia_insights(
+    moves_df: pd.DataFrame,
+    per_game_rows: list[dict[str, Any]],
+    maia_scorer: MaiaDivergenceScorer,
+    max_total_positions: int = 40,
+) -> dict[str, Any]:
+    """Run band-matched Maia directly on non-opening positions when ``%eval`` is absent.
+
+    ML rigor note:
+    - This NEVER modifies ``user_pg`` features passed to the frozen v2.5 model and
+      NEVER fabricates ``%eval`` tags. It only powers descriptive human-move match
+      stats and interactive board notes for clock-only (e.g., Chess.com API) lookups.
+    - Caps scored positions across all games at ``max_total_positions`` so CPU/Cloud
+      inference stays fast (~<0.5s with batched ONNX forward passes).
+    """
+    empty_out: dict[str, Any] = {
+        "available": False,
+        "model_name": None,
+        "n_scored": 0,
+        "mean_prob": float("nan"),
+        "top1_match_rate": float("nan"),
+        "top3_match_rate": float("nan"),
+        "surprising_count": 0,
+        "surprising_rate": float("nan"),
+        "per_game": {},
+        "most_natural_moves": [],
+        "most_surprising_moves": [],
+        "by_game_ply": {},
+    }
+    if not per_game_rows or moves_df.empty:
+        return empty_out
+    if not maia_scorer.backend_status().get("available", False):
+        return empty_out
+
+    n_games = len(per_game_rows)
+    per_game_budget = max(4, int(np.ceil(max_total_positions / max(1, n_games))))
+    selected_candidates: list[dict[str, Any]] = []
+
+    for g_info in per_game_rows:
+        gid = str(g_info["game_id"])
+        g_color = str(g_info["color"])
+        g_is_white = 1 if g_color == "white" else 0
+        g_band = str(g_info["elo_band"])
+        g_opp = str(g_info.get("opponent", ""))
+        g_mv = moves_df[(moves_df["game_id"] == gid) & (moves_df["is_white"] == g_is_white)].copy()
+        if g_mv.empty:
+            continue
+        g_mv = g_mv[
+            g_mv["fen_before"].astype(str).str.len().gt(0)
+            & g_mv["move_uci"].astype(str).str.len().gt(0)
+        ].sort_values("ply")
+        if g_mv.empty:
+            continue
+
+        # 1) Prioritize the player's longest-think post-opening decisions (up to 3 per game).
+        think_pool = g_mv[(g_mv["ply"] > 10) & g_mv["think_time_sec"].notna()]
+        if think_pool.empty:
+            think_pool = g_mv[(g_mv["ply"] > 6) & g_mv["think_time_sec"].notna()]
+        deep_plies = (
+            think_pool.sort_values("think_time_sec", ascending=False)["ply"].head(3).astype(int).tolist()
+        )
+
+        # 2) Add evenly spaced middlegame/endgame positions (ply >= 16; fallback ply > 10 for short games).
+        pos_pool = g_mv[g_mv["ply"] >= 16]
+        if len(pos_pool) < 3:
+            pos_pool = g_mv[g_mv["ply"] > 10]
+        if pos_pool.empty:
+            pos_pool = g_mv
+
+        chosen_plies: list[int] = list(dict.fromkeys(deep_plies))
+        remaining_slots = max(0, per_game_budget - len(chosen_plies))
+        extra_pool = pos_pool[~pos_pool["ply"].isin(chosen_plies)]
+        if remaining_slots > 0 and not extra_pool.empty:
+            if len(extra_pool) <= remaining_slots:
+                sample_idx = np.arange(len(extra_pool))
+            else:
+                sample_idx = np.linspace(0, len(extra_pool) - 1, remaining_slots, dtype=int)
+            for p_val in extra_pool.iloc[sample_idx]["ply"].astype(int).tolist():
+                if p_val not in chosen_plies:
+                    chosen_plies.append(p_val)
+
+        sub = g_mv[g_mv["ply"].isin(chosen_plies)].sort_values("ply")
+        for _, r in sub.iterrows():
+            ply = int(r["ply"])
+            move_no = (ply + 1) // 2
+            is_w = int(r["is_white"]) == 1
+            tt = float(r["think_time_sec"]) if np.isfinite(r.get("think_time_sec", np.nan)) else float("nan")
+            clk = float(r["clk_sec"]) if np.isfinite(r.get("clk_sec", np.nan)) else float("nan")
+            selected_candidates.append(
+                {
+                    "game_id": gid,
+                    "color": g_color,
+                    "opponent": g_opp,
+                    "elo_band": g_band,
+                    "model_name": MAIA_ELO_BAND_TO_MODEL.get(g_band, MAIA_ELO_BAND_TO_MODEL["unknown"]),
+                    "ply": ply,
+                    "move_no": move_no,
+                    "side_dot": "." if is_w else "...",
+                    "is_white": is_w,
+                    "move_san": str(r.get("move_san") or r.get("move_uci") or ""),
+                    "move_uci": str(r.get("move_uci") or ""),
+                    "fen_before": str(r.get("fen_before") or ""),
+                    "fen_after": str(r.get("fen_after") or ""),
+                    "think_time_sec": tt,
+                    "clk_sec": clk,
+                    "phase": _ply_phase_label(ply),
+                    "is_deep_think": ply in deep_plies,
+                }
+            )
+
+    if not selected_candidates:
+        return empty_out
+
+    # Keep global cap while preserving deep-think moves first across games.
+    if len(selected_candidates) > max_total_positions:
+        deep_first = [c for c in selected_candidates if c["is_deep_think"]]
+        others = [c for c in selected_candidates if not c["is_deep_think"]]
+        selected_candidates = (deep_first + others)[:max_total_positions]
+
+    # Batch-evaluate legal policy distributions once per unique (model_name, fen_before).
+    policy_lookup: dict[tuple[str, str], dict[str, float]] = {}
+    if maia_scorer.policy_fn is not None:
+        seen_keys: set[tuple[str, str]] = set()
+        for item in selected_candidates:
+            pk = (item["model_name"], item["fen_before"])
+            if pk in seen_keys:
+                continue
+            seen_keys.add(pk)
+            try:
+                dist = maia_scorer.policy_fn(item["fen_before"], item["elo_band"])
+                if isinstance(dist, dict) and dist:
+                    policy_lookup[pk] = {str(k): float(v) for k, v in dist.items() if np.isfinite(float(v))}
+            except Exception:
+                continue
+    else:
+        by_model: dict[str, list[str]] = {}
+        seen_fens: dict[str, set[str]] = {}
+        for item in selected_candidates:
+            m_name = item["model_name"]
+            fen = item["fen_before"]
+            bucket = seen_fens.setdefault(m_name, set())
+            if fen not in bucket:
+                bucket.add(fen)
+                by_model.setdefault(m_name, []).append(fen)
+
+        for m_name, fens in by_model.items():
+            try:
+                sess = maia_scorer._get_session(m_name)
+                if sess is None:
+                    continue
+                input_name = sess.get_inputs()[0].name
+                for start in range(0, len(fens), 64):
+                    chunk = fens[start : start + 64]
+                    boards = [chess.Board(f) for f in chunk]
+                    batch_planes = np.concatenate([encode_fen_to_lc0_planes(b) for b in boards], axis=0)
+                    logits_batch = sess.run(None, {input_name: batch_planes})[0]
+                    for fen, logits in zip(chunk, logits_batch):
+                        board = chess.Board(fen)
+                        dist = softmax_legal_policy(logits, board)
+                        if dist:
+                            policy_lookup[(m_name, fen)] = dist
+            except Exception:
+                continue
+
+    scored_items: list[dict[str, Any]] = []
+    by_game_ply: dict[tuple[str, int], dict[str, Any]] = {}
+    for item in selected_candidates:
+        dist = policy_lookup.get((item["model_name"], item["fen_before"]))
+        if not dist:
+            continue
+        uci = item["move_uci"]
+        if uci not in dist:
+            continue
+
+        ranked = sorted(dist.items(), key=lambda kv: kv[1], reverse=True)
+        rank_idx = next((idx + 1 for idx, (mv_u, _) in enumerate(ranked) if mv_u == uci), len(ranked))
+        played_prob = float(np.clip(dist[uci], 0.0, 1.0))
+        top_uci, top_prob = ranked[0]
+        top_san: str | None = None
+        try:
+            board = chess.Board(item["fen_before"])
+            mv_obj = chess.Move.from_uci(top_uci)
+            if mv_obj in board.legal_moves:
+                top_san = board.san(mv_obj)
+        except Exception:
+            top_san = top_uci
+
+        is_top1 = rank_idx == 1
+        is_top3 = rank_idx <= 3
+        is_surprising = played_prob < 0.08
+        enriched = {
+            **item,
+            "move_label": f"{item['move_no']}{item['side_dot']} {item['move_san']}",
+            "maia_prob": played_prob,
+            "maia_top_uci": top_uci,
+            "maia_top_san": top_san,
+            "maia_top_prob": float(np.clip(top_prob, 0.0, 1.0)),
+            "maia_rank": int(rank_idx),
+            "is_maia_top1": is_top1,
+            "is_maia_top3": is_top3,
+            "is_surprising": is_surprising,
+        }
+        scored_items.append(enriched)
+        by_game_ply[(item["game_id"], item["ply"])] = {
+            "maia_prob": played_prob,
+            "maia_top_san": top_san,
+            "maia_top_prob": float(np.clip(top_prob, 0.0, 1.0)),
+            "maia_rank": int(rank_idx),
+            "is_maia_top1": is_top1,
+            "is_maia_top3": is_top3,
+            "is_positional_maia": True,
+        }
+
+    if not scored_items:
+        return empty_out
+
+    probs = np.array([s["maia_prob"] for s in scored_items], dtype=float)
+    top1_hits = np.array([1.0 if s["is_maia_top1"] else 0.0 for s in scored_items], dtype=float)
+    top3_hits = np.array([1.0 if s["is_maia_top3"] else 0.0 for s in scored_items], dtype=float)
+    surp_hits = np.array([1.0 if s["is_surprising"] else 0.0 for s in scored_items], dtype=float)
+
+    per_game_stats: dict[str, dict[str, Any]] = {}
+    for s in scored_items:
+        per_game_stats.setdefault(s["game_id"], []).append(s)
+    per_game_summary = {
+        gid: {
+            "n_scored": len(items),
+            "mean_prob": float(np.mean([x["maia_prob"] for x in items])),
+            "top1_rate": float(np.mean([1.0 if x["is_maia_top1"] else 0.0 for x in items])),
+            "top3_rate": float(np.mean([1.0 if x["is_maia_top3"] else 0.0 for x in items])),
+        }
+        for gid, items in per_game_stats.items()
+    }
+
+    sorted_by_prob = sorted(scored_items, key=lambda x: x["maia_prob"], reverse=True)
+    most_natural = [{**x, "category": "most_natural"} for x in sorted_by_prob[:3]]
+    natural_keys = {(x["game_id"], x["ply"]) for x in most_natural}
+    # Pick distinct moves for "most surprising" when enough positions were scored.
+    surprising_pool = [x for x in reversed(sorted_by_prob) if (x["game_id"], x["ply"]) not in natural_keys]
+    if not surprising_pool:
+        surprising_pool = list(reversed(sorted_by_prob))
+    most_surprising = [{**x, "category": "most_surprising"} for x in surprising_pool[:3]]
+
+    model_modes = pd.Series([s["model_name"] for s in scored_items]).mode()
+    primary_model = str(model_modes.iloc[0]) if not model_modes.empty else "maia-1700"
+
+    return {
+        "available": True,
+        "model_name": primary_model,
+        "n_scored": int(len(scored_items)),
+        "mean_prob": float(np.mean(probs)),
+        "top1_match_rate": float(np.mean(top1_hits)),
+        "top3_match_rate": float(np.mean(top3_hits)),
+        "surprising_count": int(surp_hits.sum()),
+        "surprising_rate": float(np.mean(surp_hits)),
+        "per_game": per_game_summary,
+        "most_natural_moves": most_natural,
+        "most_surprising_moves": most_surprising,
+        "by_game_ply": by_game_ply,
+    }
+
+
+def _compute_clock_insights(
+    moves_df: pd.DataFrame,
+    per_game_rows: list[dict[str, Any]],
+    pos_maia_by_gp: dict[tuple[str, int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Build deep chess-player pacing insights (phases, time trouble, rhythm, deep thinks)."""
+    pos_lookup = pos_maia_by_gp or {}
+    empty_phase = {"mean_sec": float("nan"), "median_sec": float("nan"), "n_moves": 0}
+    if not per_game_rows or moves_df.empty:
+        return {
+            "dominant_tc_cat": "unknown",
+            "tc_labels": [],
+            "is_mixed_tc": False,
+            "phases": {"opening": empty_phase, "middlegame": empty_phase, "endgame": empty_phase},
+            "time_trouble": {
+                "n_low_time_moves": 0,
+                "pct_low_time_moves": 0.0,
+                "games_with_time_trouble": 0,
+                "n_games": len(per_game_rows),
+                "low_time_median_sec": float("nan"),
+                "normal_time_median_sec": float("nan"),
+                "min_clk_sec": float("nan"),
+            },
+            "consistency": {
+                "overall_mean_sec": float("nan"),
+                "overall_median_sec": float("nan"),
+                "fastest_move_sec": float("nan"),
+                "slowest_move_sec": float("nan"),
+                "frac_under_1s": float("nan"),
+                "frac_over_15s": float("nan"),
+                "per_game_mean_min": float("nan"),
+                "per_game_mean_max": float("nan"),
+                "per_game_median_min": float("nan"),
+                "per_game_median_max": float("nan"),
+            },
+            "deepest_thinks": [],
+        }
+
+    selected_frames: list[pd.DataFrame] = []
+    meta_by_gid = {str(g["game_id"]): g for g in per_game_rows}
+    for g_info in per_game_rows:
+        gid = str(g_info["game_id"])
+        g_is_white = 1 if str(g_info["color"]) == "white" else 0
+        sub = moves_df[(moves_df["game_id"] == gid) & (moves_df["is_white"] == g_is_white)].copy()
+        if not sub.empty:
+            selected_frames.append(sub)
+
+    if not selected_frames:
+        return _compute_clock_insights(pd.DataFrame(), [], pos_lookup)
+
+    sel_mv = pd.concat(selected_frames, ignore_index=True)
+    tc_cats = [str(g.get("time_control_cat", "other")) for g in per_game_rows]
+    unique_tc_cats = sorted({c for c in tc_cats if c and c != "other"})
+    is_mixed_tc = len(unique_tc_cats) > 1
+    dominant_tc_cat = (
+        "mixed"
+        if is_mixed_tc
+        else (unique_tc_cats[0] if unique_tc_cats else "unknown")
+    )
+    tc_labels = list(dict.fromkeys(str(g.get("time_control_display", g.get("time_control", ""))) for g in per_game_rows))
+    tc_labels = [lbl for lbl in tc_labels if lbl]
+
+    def _phase_stats(mask: pd.Series) -> dict[str, Any]:
+        vals = sel_mv.loc[mask & sel_mv["think_time_sec"].notna(), "think_time_sec"].to_numpy(dtype=float)
+        vals = vals[np.isfinite(vals)]
+        if len(vals) == 0:
+            return {"mean_sec": float("nan"), "median_sec": float("nan"), "n_moves": 0}
+        return {
+            "mean_sec": float(np.mean(vals)),
+            "median_sec": float(np.median(vals)),
+            "n_moves": int(len(vals)),
+        }
+
+    phases = {
+        "opening": _phase_stats(sel_mv["ply"] <= 16),
+        "middlegame": _phase_stats((sel_mv["ply"] >= 17) & (sel_mv["ply"] <= 60)),
+        "endgame": _phase_stats(sel_mv["ply"] > 60),
+    }
+
+    # Time-trouble snapshot (< 30s remaining on the clock).
+    clk_valid = sel_mv[sel_mv["clk_sec"].notna()].copy()
+    low_mask = clk_valid["clk_sec"] < 30.0
+    low_tt = clk_valid.loc[low_mask & clk_valid["think_time_sec"].notna(), "think_time_sec"].to_numpy(dtype=float)
+    norm_tt = clk_valid.loc[(~low_mask) & clk_valid["think_time_sec"].notna(), "think_time_sec"].to_numpy(dtype=float)
+    games_with_tt = int(clk_valid.loc[low_mask, "game_id"].nunique()) if low_mask.any() else 0
+    time_trouble = {
+        "n_low_time_moves": int(low_mask.sum()),
+        "pct_low_time_moves": float(low_mask.mean()) if len(clk_valid) > 0 else 0.0,
+        "games_with_time_trouble": games_with_tt,
+        "n_games": int(len(per_game_rows)),
+        "low_time_median_sec": float(np.median(low_tt)) if len(low_tt) > 0 else float("nan"),
+        "normal_time_median_sec": float(np.median(norm_tt)) if len(norm_tt) > 0 else float("nan"),
+        "min_clk_sec": float(clk_valid["clk_sec"].min()) if not clk_valid.empty else float("nan"),
+    }
+
+    # Overall consistency & rhythm across all finite player think times.
+    all_tt = sel_mv.loc[sel_mv["think_time_sec"].notna(), "think_time_sec"].to_numpy(dtype=float)
+    all_tt = all_tt[np.isfinite(all_tt)]
+    pg_means = [float(g["avg_think_sec"]) for g in per_game_rows if np.isfinite(g.get("avg_think_sec", np.nan))]
+    pg_meds = [float(g["median_think_sec"]) for g in per_game_rows if np.isfinite(g.get("median_think_sec", np.nan))]
+    consistency = {
+        "overall_mean_sec": float(np.mean(all_tt)) if len(all_tt) > 0 else float("nan"),
+        "overall_median_sec": float(np.median(all_tt)) if len(all_tt) > 0 else float("nan"),
+        "fastest_move_sec": float(np.min(all_tt)) if len(all_tt) > 0 else float("nan"),
+        "slowest_move_sec": float(np.max(all_tt)) if len(all_tt) > 0 else float("nan"),
+        "frac_under_1s": float((all_tt < 1.0).mean()) if len(all_tt) > 0 else float("nan"),
+        "frac_over_15s": float((all_tt >= 15.0).mean()) if len(all_tt) > 0 else float("nan"),
+        "per_game_mean_min": float(min(pg_means)) if pg_means else float("nan"),
+        "per_game_mean_max": float(max(pg_means)) if pg_means else float("nan"),
+        "per_game_median_min": float(min(pg_meds)) if pg_meds else float("nan"),
+        "per_game_median_max": float(max(pg_meds)) if pg_meds else float("nan"),
+    }
+
+    # Top 5 longest post-opening "deep think" moments wired directly into the board.
+    deep_pool = sel_mv[(sel_mv["ply"] > 10) & sel_mv["think_time_sec"].notna()].copy()
+    if len(deep_pool) < 3:
+        deep_pool = sel_mv[(sel_mv["ply"] > 6) & sel_mv["think_time_sec"].notna()].copy()
+    if deep_pool.empty:
+        deep_pool = sel_mv[sel_mv["think_time_sec"].notna()].copy()
+    deep_pool = deep_pool.sort_values("think_time_sec", ascending=False).head(5)
+
+    deepest_thinks: list[dict[str, Any]] = []
+    for _, r in deep_pool.iterrows():
+        gid = str(r["game_id"])
+        ply = int(r["ply"])
+        move_no = (ply + 1) // 2
+        is_w = int(r["is_white"]) == 1
+        g_meta = meta_by_gid.get(gid, {})
+        pm = pos_lookup.get((gid, ply), {})
+        deepest_thinks.append(
+            {
+                "game_id": gid,
+                "color": "white" if is_w else "black",
+                "opponent": str(g_meta.get("opponent", "")),
+                "ply": ply,
+                "move_no": move_no,
+                "side_dot": "." if is_w else "...",
+                "is_white": is_w,
+                "move_san": str(r.get("move_san") or r.get("move_uci") or ""),
+                "move_uci": str(r.get("move_uci") or ""),
+                "move_label": f"{move_no}{'.' if is_w else '...'} {r.get('move_san') or r.get('move_uci') or ''}",
+                "fen_before": str(r.get("fen_before") or ""),
+                "fen_after": str(r.get("fen_after") or ""),
+                "think_time_sec": float(r["think_time_sec"]),
+                "clk_sec": float(r["clk_sec"]) if np.isfinite(r.get("clk_sec", np.nan)) else float("nan"),
+                "phase": _ply_phase_label(ply),
+                "maia_prob": pm.get("maia_prob", float("nan")),
+                "maia_top_san": pm.get("maia_top_san"),
+                "maia_top_prob": pm.get("maia_top_prob", float("nan")),
+                "maia_rank": pm.get("maia_rank"),
+            }
+        )
+
+    return {
+        "dominant_tc_cat": dominant_tc_cat,
+        "tc_labels": tc_labels,
+        "is_mixed_tc": is_mixed_tc,
+        "phases": phases,
+        "time_trouble": time_trouble,
+        "consistency": consistency,
+        "deepest_thinks": deepest_thinks,
+    }
+
+
 def analyze_pgn_text(
     pgn_text: str,
     bundle: dict[str, Any],
@@ -715,21 +1176,72 @@ def analyze_pgn_text(
         gid = str(g["game_id"])
         meta = meta_by_id.get(gid, {})
         color = str(g["color"])
+        is_w_int = 1 if color == "white" else 0
         opp_name = meta.get("black" if color == "white" else "white", "")
+        tc_raw = str(meta.get("time_control", ""))
+        tc_cat = str(meta.get("time_control_cat") or "other")
+        tc_display = _format_time_control_label(tc_raw, tc_cat)
+
+        # Pull move-level clock and rating stats directly from moves_df for this player-game.
+        g_mv = moves_df[(moves_df["game_id"] == gid) & (moves_df["is_white"] == is_w_int)].copy()
+        if not g_mv.empty:
+            first_row = g_mv.iloc[0]
+            raw_p_elo = float(first_row["raw_player_elo"]) if "raw_player_elo" in g_mv.columns and np.isfinite(first_row["raw_player_elo"]) else float("nan")
+            mapped_p_elo = float(first_row["mapped_player_elo"]) if "mapped_player_elo" in g_mv.columns and np.isfinite(first_row["mapped_player_elo"]) else float("nan")
+            opp_elo = float(first_row["opponent_elo"]) if "opponent_elo" in g_mv.columns and np.isfinite(first_row["opponent_elo"]) else float("nan")
+            tt_vals = g_mv["think_time_sec"].to_numpy(dtype=float)
+            tt_finite = tt_vals[np.isfinite(tt_vals)]
+            avg_think = float(np.mean(tt_finite)) if len(tt_finite) > 0 else float("nan")
+            med_think = float(np.median(tt_finite)) if len(tt_finite) > 0 else float("nan")
+            n_moves_total = int(len(g_mv))
+            low_tt_lt30 = int((g_mv["clk_sec"].notna() & (g_mv["clk_sec"] < 30.0)).sum())
+
+            # Longest post-opening think in this game (fallback to all moves if very short).
+            lt_pool = g_mv[(g_mv["ply"] > 10) & g_mv["think_time_sec"].notna()]
+            if lt_pool.empty:
+                lt_pool = g_mv[g_mv["think_time_sec"].notna()]
+            if not lt_pool.empty:
+                lt_row = lt_pool.sort_values("think_time_sec", ascending=False).iloc[0]
+                lt_ply = int(lt_row["ply"])
+                lt_sec = float(lt_row["think_time_sec"])
+                lt_san = str(lt_row.get("move_san") or lt_row.get("move_uci") or "")
+                lt_dot = "." if is_w_int == 1 else "..."
+                lt_label = f"{(lt_ply + 1) // 2}{lt_dot} {lt_san} ({lt_sec:.1f}s)"
+            else:
+                lt_ply, lt_sec, lt_label = -1, float("nan"), "n/a"
+        else:
+            raw_p_elo = mapped_p_elo = opp_elo = float("nan")
+            avg_think = med_think = lt_sec = float("nan")
+            n_moves_total = low_tt_lt30 = 0
+            lt_ply, lt_label = -1, "n/a"
+
         per_game_rows.append(
             {
                 "game_id": gid,
                 "site_url": meta.get("site_url", ""),
                 "color": color,
                 "opponent": opp_name,
+                "opponent_elo": opp_elo,
                 "player_elo": float(g["player_elo"]) if np.isfinite(g["player_elo"]) else float("nan"),
+                "raw_player_elo": raw_p_elo,
+                "mapped_player_elo": mapped_p_elo,
                 "elo_band": str(g["elo_band"]),
-                "time_control": meta.get("time_control", ""),
+                "time_control": tc_raw,
+                "time_control_cat": tc_cat,
+                "time_control_display": tc_display,
                 "result": meta.get("result", ""),
+                "player_result_label": _player_result_label(str(meta.get("result", "")), color),
                 "has_eval": bool(meta.get("has_eval", True)),
                 "bot_score": float(g["bot_score"]),
+                "n_moves_total": n_moves_total,
                 "n_moves_post_open": int(g["n_moves_post_open"]),
                 "n_crit_moves": int(g["n_crit_moves"]),
+                "avg_think_sec": avg_think,
+                "median_think_sec": med_think,
+                "longest_think_sec": lt_sec,
+                "longest_think_ply": lt_ply,
+                "longest_think_label": lt_label,
+                "low_time_moves_lt30": low_tt_lt30,
                 "frac_moves_under_1s": float(g["frac_moves_under_1s"]) if np.isfinite(g["frac_moves_under_1s"]) else float("nan"),
                 "think_time_entropy": float(g["think_time_entropy"]) if np.isfinite(g["think_time_entropy"]) else float("nan"),
                 "crit_cpl_mean": float(g["crit_cpl_mean"]) if np.isfinite(g["crit_cpl_mean"]) else float("nan"),
@@ -737,11 +1249,54 @@ def analyze_pgn_text(
                 "maia_mean_prob": float(g["maia_mean_prob"]) if np.isfinite(g.get("maia_mean_prob", np.nan)) else float("nan"),
                 "maia_inhuman_count": float(g["maia_inhuman_count"]) if np.isfinite(g.get("maia_inhuman_count", np.nan)) else float("nan"),
                 "n_maia_scored": int(g.get("n_maia_scored", 0)),
+                "positional_maia_mean_prob": float("nan"),
+                "positional_maia_top1_rate": float("nan"),
+                "positional_maia_top3_rate": float("nan"),
+                "positional_maia_n_scored": 0,
             }
         )
 
-    # Sort games for highlight selection (highest single-game score first).
-    top_game_info = max(per_game_rows, key=lambda r: r["bot_score"])
+    # Determine eval coverage early so clock-only games can unlock descriptive positional Maia.
+    eval_coverage = str(parsed.get("has_eval_coverage", "full"))
+    is_limited_eval = eval_coverage != "full"
+
+    # Optional descriptive positional Maia insights for clock-only games (never touches model features).
+    positional_maia = (
+        _compute_positional_maia_insights(moves_df, per_game_rows, scorer, max_total_positions=40)
+        if is_limited_eval
+        else {
+            "available": False,
+            "model_name": None,
+            "n_scored": 0,
+            "mean_prob": float("nan"),
+            "top1_match_rate": float("nan"),
+            "top3_match_rate": float("nan"),
+            "surprising_count": 0,
+            "surprising_rate": float("nan"),
+            "per_game": {},
+            "most_natural_moves": [],
+            "most_surprising_moves": [],
+            "by_game_ply": {},
+        }
+    )
+    pos_maia_by_gp: dict[tuple[str, int], dict[str, Any]] = positional_maia.get("by_game_ply") or {}
+    pos_maia_pg: dict[str, dict[str, Any]] = positional_maia.get("per_game") or {}
+    for g_row in per_game_rows:
+        pm_g = pos_maia_pg.get(g_row["game_id"])
+        if pm_g:
+            g_row["positional_maia_mean_prob"] = float(pm_g["mean_prob"])
+            g_row["positional_maia_top1_rate"] = float(pm_g["top1_rate"])
+            g_row["positional_maia_top3_rate"] = float(pm_g["top3_rate"])
+            g_row["positional_maia_n_scored"] = int(pm_g["n_scored"])
+
+    # Rich clock-phase, time-trouble, consistency, and deep-think analytics.
+    clock_insights = _compute_clock_insights(moves_df, per_game_rows, pos_maia_by_gp=pos_maia_by_gp)
+
+    # Sort games for highlight selection (highest single-game score first; longest game tie-break in clock-only).
+    top_game_info = max(
+        per_game_rows,
+        key=lambda r: (r["bot_score"], r["n_moves_total"] if is_limited_eval else 0),
+    )
     top_gid = top_game_info["game_id"]
     top_color = top_game_info["color"]
     top_is_white = 1 if top_color == "white" else 0
@@ -751,69 +1306,159 @@ def analyze_pgn_text(
     full_mv = moves_df[moves_df["game_id"] == top_gid].copy()
     annotated_mv = annotate_inverse_complexity_flags(annotate_move_eval_signals(full_mv))
     player_mv = annotated_mv[annotated_mv["is_white"] == top_is_white].copy()
-    top_moves_df = select_anomalous_moves(player_mv, top_k=top_k_moves)
 
     # Attach live Maia probabilities + top human move SAN for each highlighted position.
     maia_available = bool(maia_status.get("available", False))
     top_moves_out: list[dict[str, Any]] = []
     top_maia_by_ply: dict[int, dict[str, Any]] = {}
-    for _, m in top_moves_df.iterrows():
-        ply = int(m["ply"])
-        move_no = (ply + 1) // 2
-        is_w = int(m["is_white"]) == 1
-        fen_before = str(m.get("fen_before") or "")
-        move_uci = str(m.get("move_uci") or "")
-        move_san = str(m.get("move_san") or move_uci)
 
-        maia_prob = float("nan")
-        maia_top_san: str | None = None
-        maia_top_prob = float("nan")
-        if maia_available and fen_before and move_uci and np.isfinite(m.get("eval_cp", np.nan)):
-            maia_prob, maia_top_san, maia_top_prob = _maia_move_detail(
-                scorer, fen_before, move_uci, top_band
-            )
+    if not is_limited_eval:
+        top_moves_df = select_anomalous_moves(player_mv, top_k=top_k_moves)
+        for _, m in top_moves_df.iterrows():
+            ply = int(m["ply"])
+            move_no = (ply + 1) // 2
+            is_w = int(m["is_white"]) == 1
+            fen_before = str(m.get("fen_before") or "")
+            move_uci = str(m.get("move_uci") or "")
+            move_san = str(m.get("move_san") or move_uci)
 
-        cpl_cp = float(m["cpl_cp"]) if np.isfinite(m.get("cpl_cp", np.nan)) else float("nan")
-        prev_eval = float(m["prev_eval"]) if np.isfinite(m.get("prev_eval", np.nan)) else float("nan")
-        eval_after = float(m["eval_cp"]) if np.isfinite(m.get("eval_cp", np.nan)) else float("nan")
-        tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
-        prev_delta = float(m["prev_eval_delta_cp"]) if np.isfinite(m.get("prev_eval_delta_cp", np.nan)) else float("nan")
+            maia_prob = float("nan")
+            maia_top_san: str | None = None
+            maia_top_prob = float("nan")
+            if maia_available and fen_before and move_uci and np.isfinite(m.get("eval_cp", np.nan)):
+                maia_prob, maia_top_san, maia_top_prob = _maia_move_detail(
+                    scorer, fen_before, move_uci, top_band
+                )
 
-        top_maia_by_ply[ply] = {
-            "maia_prob": maia_prob,
-            "maia_top_san": maia_top_san,
-            "maia_top_prob": maia_top_prob,
-            "anomaly_reason": str(m.get("anomaly_reason", "")),
-        }
+            cpl_cp = float(m["cpl_cp"]) if np.isfinite(m.get("cpl_cp", np.nan)) else float("nan")
+            prev_eval = float(m["prev_eval"]) if np.isfinite(m.get("prev_eval", np.nan)) else float("nan")
+            eval_after = float(m["eval_cp"]) if np.isfinite(m.get("eval_cp", np.nan)) else float("nan")
+            tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
+            prev_delta = float(m["prev_eval_delta_cp"]) if np.isfinite(m.get("prev_eval_delta_cp", np.nan)) else float("nan")
 
-        top_moves_out.append(
-            {
-                "game_id": top_gid,
-                "site_url": top_game_info.get("site_url", ""),
-                "color": top_color,
-                "ply": ply,
-                "move_no": move_no,
-                "side_dot": "." if is_w else "...",
-                "is_white": is_w,
-                "move_uci": move_uci,
-                "move_san": move_san,
-                "fen_before": fen_before,
-                "fen_after": str(m.get("fen_after") or ""),
-                "prev_eval": prev_eval,
-                "eval_cp": eval_after,
-                "cpl_cp": cpl_cp,
-                "cpl_pawns": cpl_cp / 100.0 if np.isfinite(cpl_cp) else float("nan"),
-                "prev_eval_delta_cp": prev_delta,
-                "think_time_sec": tt,
-                "is_critical": bool(m.get("is_critical", False)),
-                "is_sharp_critical": bool(m.get("is_sharp_critical", False)),
-                "anomaly_reason": str(m.get("anomaly_reason", "")),
+            top_maia_by_ply[ply] = {
                 "maia_prob": maia_prob,
                 "maia_top_san": maia_top_san,
                 "maia_top_prob": maia_top_prob,
-                "maia_model_name": MAIA_ELO_BAND_TO_MODEL.get(top_band, MAIA_ELO_BAND_TO_MODEL["unknown"]),
+                "anomaly_reason": str(m.get("anomaly_reason", "")),
             }
-        )
+
+            top_moves_out.append(
+                {
+                    "game_id": top_gid,
+                    "site_url": top_game_info.get("site_url", ""),
+                    "color": top_color,
+                    "ply": ply,
+                    "move_no": move_no,
+                    "side_dot": "." if is_w else "...",
+                    "is_white": is_w,
+                    "move_uci": move_uci,
+                    "move_san": move_san,
+                    "fen_before": fen_before,
+                    "fen_after": str(m.get("fen_after") or ""),
+                    "prev_eval": prev_eval,
+                    "eval_cp": eval_after,
+                    "cpl_cp": cpl_cp,
+                    "cpl_pawns": cpl_cp / 100.0 if np.isfinite(cpl_cp) else float("nan"),
+                    "prev_eval_delta_cp": prev_delta,
+                    "think_time_sec": tt,
+                    "is_critical": bool(m.get("is_critical", False)),
+                    "is_sharp_critical": bool(m.get("is_sharp_critical", False)),
+                    "anomaly_reason": str(m.get("anomaly_reason", "")),
+                    "maia_prob": maia_prob,
+                    "maia_top_san": maia_top_san,
+                    "maia_top_prob": maia_top_prob,
+                    "maia_model_name": MAIA_ELO_BAND_TO_MODEL.get(top_band, MAIA_ELO_BAND_TO_MODEL["unknown"]),
+                }
+            )
+    else:
+        # Clock-only standout moments: pick up to 3 informative positions from the top game
+        # (deepest think + most surprising positional Maia + most natural positional Maia,
+        # falling back to top 3 deepest thinks when Maia weights are unavailable).
+        standout_keys: list[tuple[int, str]] = []
+        seen_plies: set[int] = set()
+
+        def _add_standout(ply_val: int, reason: str) -> None:
+            if ply_val not in seen_plies and len(standout_keys) < top_k_moves:
+                seen_plies.add(ply_val)
+                standout_keys.append((ply_val, reason))
+
+        top_deep = [d for d in clock_insights["deepest_thinks"] if d["game_id"] == top_gid]
+        if top_deep:
+            _add_standout(int(top_deep[0]["ply"]), "Deepest think")
+        if positional_maia.get("available"):
+            for s in positional_maia.get("most_surprising_moves", []):
+                if s["game_id"] == top_gid:
+                    _add_standout(int(s["ply"]), "Most surprising human choice")
+                    break
+            for n in positional_maia.get("most_natural_moves", []):
+                if n["game_id"] == top_gid:
+                    _add_standout(int(n["ply"]), "Most natural human choice")
+                    break
+        for d in top_deep[1:]:
+            _add_standout(int(d["ply"]), "Long think")
+        if len(standout_keys) < top_k_moves:
+            extra_p = player_mv[player_mv["think_time_sec"].notna()].sort_values("think_time_sec", ascending=False)
+            for _, er in extra_p.iterrows():
+                _add_standout(int(er["ply"]), "Long think")
+
+        pm_by_ply = {int(m["ply"]): m for _, m in player_mv.iterrows()}
+        for ply, reason in standout_keys:
+            m = pm_by_ply.get(ply)
+            if m is None:
+                continue
+            move_no = (ply + 1) // 2
+            is_w = int(m["is_white"]) == 1
+            pm_info = pos_maia_by_gp.get((top_gid, ply), {})
+            tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
+            top_maia_by_ply[ply] = {
+                "maia_prob": pm_info.get("maia_prob", float("nan")),
+                "maia_top_san": pm_info.get("maia_top_san"),
+                "maia_top_prob": pm_info.get("maia_top_prob", float("nan")),
+                "maia_rank": pm_info.get("maia_rank"),
+                "is_positional_maia": bool(pm_info),
+                "anomaly_reason": reason,
+            }
+            top_moves_out.append(
+                {
+                    "game_id": top_gid,
+                    "site_url": top_game_info.get("site_url", ""),
+                    "color": top_color,
+                    "ply": ply,
+                    "move_no": move_no,
+                    "side_dot": "." if is_w else "...",
+                    "is_white": is_w,
+                    "move_uci": str(m.get("move_uci") or ""),
+                    "move_san": str(m.get("move_san") or m.get("move_uci") or ""),
+                    "fen_before": str(m.get("fen_before") or ""),
+                    "fen_after": str(m.get("fen_after") or ""),
+                    "prev_eval": float("nan"),
+                    "eval_cp": float("nan"),
+                    "cpl_cp": float("nan"),
+                    "cpl_pawns": float("nan"),
+                    "prev_eval_delta_cp": float("nan"),
+                    "think_time_sec": tt,
+                    "is_critical": False,
+                    "is_sharp_critical": False,
+                    "is_deep_think": reason in {"Deepest think", "Long think"},
+                    "is_positional_maia": bool(pm_info),
+                    "anomaly_reason": reason,
+                    "maia_prob": pm_info.get("maia_prob", float("nan")),
+                    "maia_top_san": pm_info.get("maia_top_san"),
+                    "maia_top_prob": pm_info.get("maia_top_prob", float("nan")),
+                    "maia_rank": pm_info.get("maia_rank"),
+                    "maia_model_name": positional_maia.get("model_name")
+                    or MAIA_ELO_BAND_TO_MODEL.get(top_band, MAIA_ELO_BAND_TO_MODEL["unknown"]),
+                }
+            )
+
+    # Track deepest-think plies per game for quick-jump markers in the interactive board.
+    deep_plies_by_gid: dict[str, set[int]] = {}
+    for d in clock_insights["deepest_thinks"]:
+        deep_plies_by_gid.setdefault(str(d["game_id"]), set()).add(int(d["ply"]))
+    for g_row in per_game_rows:
+        if g_row["longest_think_ply"] > 0:
+            deep_plies_by_gid.setdefault(g_row["game_id"], set()).add(int(g_row["longest_think_ply"]))
 
     # Build full move lists for every game of the selected player (for interactive move board).
     game_moves_by_id: dict[str, list[dict[str, Any]]] = {}
@@ -824,11 +1469,11 @@ def analyze_pgn_text(
         if g_full.empty:
             continue
         g_ann = annotate_inverse_complexity_flags(annotate_move_eval_signals(g_full))
-        # Match top_moves for the top game; for other games flag top-3 player moves locally.
+        # Match top_moves for the top game; for other games flag top-3 standout player moves locally.
         if gid == top_gid:
             g_top_plies = {m["ply"] for m in top_moves_out}
             g_reason_by_ply = {m["ply"]: m["anomaly_reason"] for m in top_moves_out}
-        else:
+        elif not is_limited_eval:
             g_p_mv = g_ann[g_ann["is_white"] == g_is_white].copy()
             g_sel = select_anomalous_moves(g_p_mv, top_k=top_k_moves)
             g_top_plies = {int(r["ply"]) for _, r in g_sel.iterrows()} if not g_sel.empty else set()
@@ -837,6 +1482,9 @@ def analyze_pgn_text(
                 if not g_sel.empty
                 else {}
             )
+        else:
+            g_top_plies = set(deep_plies_by_gid.get(gid, set()))
+            g_reason_by_ply = {p: "Deep think" for p in g_top_plies}
 
         mv_list: list[dict[str, Any]] = []
         for _, m in g_ann.sort_values("ply").iterrows():
@@ -847,7 +1495,10 @@ def analyze_pgn_text(
             prev_eval = float(m["prev_eval"]) if np.isfinite(m.get("prev_eval", np.nan)) else float("nan")
             eval_after = float(m["eval_cp"]) if np.isfinite(m.get("eval_cp", np.nan)) else float("nan")
             tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
-            maia_extra = top_maia_by_ply.get(ply, {}) if gid == top_gid else {}
+            maia_extra = dict(top_maia_by_ply.get(ply, {})) if gid == top_gid else {}
+            pm_extra = pos_maia_by_gp.get((gid, ply))
+            if pm_extra:
+                maia_extra.update(pm_extra)
 
             mv_list.append(
                 {
@@ -869,11 +1520,16 @@ def analyze_pgn_text(
                     "think_time_sec": tt,
                     "is_critical": bool(m.get("is_critical", False)),
                     "is_sharp_critical": bool(m.get("is_sharp_critical", False)),
+                    "is_deep_think": ply in deep_plies_by_gid.get(gid, set()),
                     "is_top_move": ply in g_top_plies,
                     "anomaly_reason": g_reason_by_ply.get(ply, maia_extra.get("anomaly_reason", "")),
                     "maia_prob": maia_extra.get("maia_prob", float("nan")),
                     "maia_top_san": maia_extra.get("maia_top_san"),
                     "maia_top_prob": maia_extra.get("maia_top_prob", float("nan")),
+                    "maia_rank": maia_extra.get("maia_rank"),
+                    "is_maia_top1": bool(maia_extra.get("is_maia_top1", False)),
+                    "is_maia_top3": bool(maia_extra.get("is_maia_top3", False)),
+                    "is_positional_maia": bool(maia_extra.get("is_positional_maia", False)),
                 }
             )
         game_moves_by_id[gid] = mv_list
@@ -892,8 +1548,6 @@ def analyze_pgn_text(
     mapped_mean = float(np.nanmean(mapped_elos)) if np.isfinite(mapped_elos).any() else float("nan")
     offset_mean = float(np.nanmean(offsets)) if np.isfinite(offsets).any() else 0.0
     is_ood = bool(sel_game_first["is_ood_source"].any()) if "is_ood_source" in sel_game_first.columns else False
-    eval_coverage = str(parsed.get("has_eval_coverage", "full"))
-    is_limited_eval = eval_coverage != "full"
 
     def _mode_str(col: str, fallback: str) -> str:
         if col not in sel_game_first.columns or sel_game_first.empty:
@@ -957,12 +1611,15 @@ def analyze_pgn_text(
         "n_crit_moves": int(user_pg["n_crit_moves"].sum()),
     }
 
+    # Keep top-level mean_elo aligned with mapped_mean_elo (fixing raw-vs-mapped display drift).
+    display_mean_elo = mapped_mean if np.isfinite(mapped_mean) else _mean_col(user_pg, "player_elo")
+
     return {
         "ok": True,
         "selected_player": selected_player,
         "available_players": available_players,
         "primary_elo_band": str(acct_row.get("primary_elo_band", "unknown")),
-        "mean_elo": _mean_col(user_pg, "player_elo"),
+        "mean_elo": display_mean_elo,
         "n_games_used": int(acct_row["n_games_used"]),
         "n_games_available": int(acct_row["n_games_available"]),
         "account_prob": float(acct_row["account_prob"]),
@@ -979,6 +1636,8 @@ def analyze_pgn_text(
         "top_moves": top_moves_out,
         "top_game_moves": game_moves_by_id.get(top_gid, []),
         "game_moves_by_id": game_moves_by_id,
+        "clock_insights": clock_insights,
+        "positional_maia": positional_maia,
         "elo_mapping": elo_mapping_summary,
         "maia_status": maia_status,
         "audit": parsed["audit"],

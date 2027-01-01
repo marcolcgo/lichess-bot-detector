@@ -33,9 +33,11 @@ from src.elo_mapping import (  # noqa: E402
     HELD_OUT_SENSITIVITY_SUMMARY,
     LIMITED_EVAL_BADGE_TEXT,
     OOD_BADGE_TEXT,
+    build_peer_context,
     evaluate_elo_offset_sensitivity,
     fit_user_domain_calibrator,
     fit_user_elo_mapping,
+    format_rating_pill,
     map_chesscom_to_lichess_elo,
 )
 from src.preprocessing import parse_time_control  # noqa: E402
@@ -77,6 +79,53 @@ _CHESSCOM_CLK_ONLY_PGN = """[Event "Live Chess"]
 6. Bc4 { [%clk 0:02:41.0] } 6... Bf5 { [%clk 0:02:38.5] }
 7. Bd2 { [%clk 0:02:36.0] } 7... e6 { [%clk 0:02:34.0] }
 8. Nd5 { [%clk 0:02:30.0] } 8... Qd8 { [%clk 0:02:27.0] } 1-0"""
+
+# Realistic ~1405 Chess.com Rapid game (10+0, zero %eval tags) reaching middlegame,
+# endgame (ply > 60), a 45s deep think, and <30s time trouble for White.
+_CHESSCOM_1405_RAPID_PGN = """[Event "Live Chess"]
+[Site "Chess.com"]
+[Date "2026.12.24"]
+[White "RapidPlayer1405"]
+[Black "RapidOpp1410"]
+[Result "1-0"]
+[WhiteElo "1405"]
+[BlackElo "1410"]
+[TimeControl "600"]
+[Link "https://www.chess.com/game/live/999140500"]
+
+1. e4 { [%clk 0:09:58] } 1... e5 { [%clk 0:09:57] }
+2. Nf3 { [%clk 0:09:54] } 2... Nc6 { [%clk 0:09:53] }
+3. Bc4 { [%clk 0:09:50] } 3... Bc5 { [%clk 0:09:49] }
+4. c3 { [%clk 0:09:45] } 4... Nf6 { [%clk 0:09:43] }
+5. d3 { [%clk 0:09:38] } 5... d6 { [%clk 0:09:36] }
+6. O-O { [%clk 0:09:31] } 6... O-O { [%clk 0:09:28] }
+7. Bb3 { [%clk 0:09:20] } 7... a6 { [%clk 0:09:18] }
+8. Nbd2 { [%clk 0:09:10] } 8... Ba7 { [%clk 0:09:06] }
+9. Re1 { [%clk 0:08:52] } 9... h6 { [%clk 0:08:50] }
+10. Nf1 { [%clk 0:08:30] } 10... Re8 { [%clk 0:08:28] }
+11. Ng3 { [%clk 0:08:08] } 11... Be6 { [%clk 0:08:02] }
+12. h3 { [%clk 0:07:45] } 12... Qd7 { [%clk 0:07:40] }
+13. Nh4 { [%clk 0:07:15] } 13... d5 { [%clk 0:07:12] }
+14. Qf3 { [%clk 0:06:30] } 14... Rad8 { [%clk 0:06:40] }
+15. Nhf5 { [%clk 0:06:00] } 15... dxe4 { [%clk 0:06:08] }
+16. dxe4 { [%clk 0:05:38] } 16... Qd3 { [%clk 0:05:35] }
+17. Be3 { [%clk 0:05:10] } 17... Bxe3 { [%clk 0:05:05] }
+18. Rxe3 { [%clk 0:04:42] } 18... Qb5 { [%clk 0:04:30] }
+19. Nxh6+ { [%clk 0:04:08] } 19... Kf8 { [%clk 0:04:02] }
+20. Nhf5 { [%clk 0:03:45] } 20... Bxb3 { [%clk 0:03:35] }
+21. axb3 { [%clk 0:03:20] } 21... Qxb3 { [%clk 0:03:10] }
+22. Nxg7 { [%clk 0:02:50] } 22... Kxg7 { [%clk 0:02:45] }
+23. Nf5+ { [%clk 0:02:30] } 23... Kf8 { [%clk 0:02:20] }
+24. Qg3 { [%clk 0:02:05] } 24... Rd1+ { [%clk 0:02:00] }
+25. Rxd1 { [%clk 0:01:48] } 25... Qxd1+ { [%clk 0:01:45] }
+26. Kh2 { [%clk 0:01:30] } 26... Rd8 { [%clk 0:01:20] }
+27. Qg7+ { [%clk 0:01:12] } 27... Ke8 { [%clk 0:01:05] }
+28. Qxf6 { [%clk 0:00:55] } 28... Qh5 { [%clk 0:00:48] }
+29. Ng7+ { [%clk 0:00:38] } 29... Kf8 { [%clk 0:00:35] }
+30. Nxh5 { [%clk 0:00:26] } 30... Rd6 { [%clk 0:00:24] }
+31. Qh8+ { [%clk 0:00:20] } 31... Ke7 { [%clk 0:00:18] }
+32. Ng3 { [%clk 0:00:14] } 32... Rd8 { [%clk 0:00:12] }
+33. Nf5+ { [%clk 0:00:09] } 33... Kd7 { [%clk 0:00:08] } 1-0"""
 
 # Forbidden statistical jargon that must NEVER appear on Tab 1.
 _TAB1_FORBIDDEN_RE = re.compile(
@@ -288,9 +337,97 @@ def test_chesscom_missing_eval_keeps_clock_only_and_marks_experimental(bundle, l
     assert np.isnan(res["account_metrics"]["crit_cpl_mean"])
 
     rep = build_plain_english_report(res, bundle)
-    assert rep["signals"][1]["badge"] == "No Computer Eval"
-    assert rep["signals"][2]["badge"] == "Needs Computer Eval"
-    assert "no computer evaluations" in rep["explanation"].lower()
+    # Zero empty placeholder cards in clock-only mode.
+    badges = [s["badge"] for s in rep["signals"]]
+    assert "No Computer Eval" not in badges
+    assert "Needs Computer Eval" not in badges
+    assert rep["signals"][0]["key"] == "clock"
+    assert rep["is_limited_eval"] is True
+    assert "skipped because computer evaluations were missing" not in rep["explanation"].lower()
+
+    # Positional Maia activates without %eval when weights are present.
+    if rep["positional_maia"]["available"]:
+        assert len(rep["signals"]) == 2
+        assert rep["signals"][1]["title"] == "Human-Like Move Match (Maia)"
+        assert rep["positional_maia"]["n_scored"] > 0
+        assert rep["positional_maia"]["most_natural_moves"]
+        assert rep["positional_maia"]["most_surprising_moves"]
+
+
+def test_chesscom_1405_rapid_rating_display_deep_clock_and_offline_maia(bundle, live_maia, tmp_path):
+    # Regression guard: raw 1405 Chess.com Rapid must map to ~1711 Lichess, never 1405 -> 1405.
+    res = analyze_pgn_text(
+        _CHESSCOM_1405_RAPID_PGN,
+        bundle=bundle,
+        maia_scorer=live_maia,
+        target_username="RapidPlayer1405",
+        allow_missing_eval=True,
+        source="chesscom",
+    )
+    assert res["ok"] is True
+    em = res["elo_mapping"]
+    assert em["raw_mean_elo"] == pytest.approx(1405.0)
+    assert round(em["mapped_mean_elo"]) == 1711
+    assert round(res["mean_elo"]) == 1711
+
+    rep = build_plain_english_report(res, bundle)
+    assert rep["rating_display"] == "~1405 Chess.com → ~1711 est. Lichess"
+    assert "1405 → ~1405" not in rep["rating_display"]
+    assert format_rating_pill(em) == "~1405 Chess.com → ~1711 est. Lichess"
+
+    p_ctx = build_peer_context(em, rep["elo_band_label"])
+    assert "1405 Chess.com" in p_ctx["player_with_benchmark"]
+    assert "1710 Lichess" in p_ctx["player_with_benchmark"]
+
+    # Peer wording must NOT call a 1405 Chess.com player "a 1500–2000 player".
+    joined_copy = " ".join(
+        [rep["explanation"]]
+        + [s["summary"] for s in rep["signals"]]
+        + [s["peer_metric_label"] for s in rep["signals"]]
+    )
+    assert "1500–2000 player" not in joined_copy
+    assert "1405 Chess.com" in rep["explanation"]
+    assert "1710 Lichess" in rep["explanation"]
+    assert "Rapid" in rep["signals"][0]["peer_metric_label"]
+
+    # Deep clock-phase & time-trouble insights are populated.
+    ci = rep["clock_insights"]
+    assert ci["dominant_tc_cat"] == "rapid"
+    assert ci["phases"]["opening"]["n_moves"] > 0
+    assert ci["phases"]["middlegame"]["n_moves"] > 0
+    assert ci["phases"]["endgame"]["n_moves"] > 0
+    assert ci["time_trouble"]["n_low_time_moves"] >= 4
+    assert ci["deepest_thinks"]
+    assert ci["deepest_thinks"][0]["move_label"] == "14. Qf3"
+    assert ci["deepest_thinks"][0]["think_time_sec"] == pytest.approx(45.0)
+
+    # Per-game snapshot fields are populated.
+    pg = rep["per_game"][0]
+    assert pg["time_control_display"] == "10+0 Rapid"
+    assert pg["opponent_elo"] == pytest.approx(1410.0)
+    assert pg["player_result_label"] == "Win"
+    assert pg["avg_think_sec"] > 0
+    assert "14. Qf3" in pg["longest_think_label"]
+
+    # Offline Maia in clock-only mode emits ONLY the active clock card (zero placeholders).
+    empty_dir = tmp_path / "no_maia"
+    empty_dir.mkdir()
+    from src.v25_features import MaiaDivergenceScorer
+
+    offline_res = analyze_pgn_text(
+        _CHESSCOM_1405_RAPID_PGN,
+        bundle=bundle,
+        maia_scorer=MaiaDivergenceScorer(weights_dir=empty_dir, cache_path=None),
+        target_username="RapidPlayer1405",
+        allow_missing_eval=True,
+        source="chesscom",
+    )
+    offline_rep = build_plain_english_report(offline_res, bundle)
+    assert len(offline_rep["signals"]) == 1
+    assert offline_rep["signals"][0]["key"] == "clock"
+    assert offline_rep["positional_maia"]["available"] is False
+    # Zero fabricated %eval tags across all moves.
+    assert all(np.isnan(m["eval_cp"]) for m in offline_rep["game_moves_by_id"]["chesscom_999140500"])
 
 
 def test_stockfish_enrichment_disabled_missing_and_mocked():
@@ -447,7 +584,7 @@ def test_move_click_board_state_selection(bundle, live_maia):
     assert first_mv["move_note"] != default_state["move_note"]
     assert not _TAB1_FORBIDDEN_RE.search(first_mv["move_note"])
 
-    # Clicking Chess.com 1. e4 and 1... d5 moves updates position cleanly.
+    # Clicking Chess.com 1. e4 and 1... d5 moves updates position cleanly, and EVERY move yields SVG + data URI.
     cc_res = analyze_pgn_text(
         _CHESSCOM_CLK_ONLY_PGN,
         bundle=bundle,
@@ -463,7 +600,13 @@ def test_move_click_board_state_selection(bundle, live_maia):
     assert st_e4["move_label"] == "1. e4"
     assert st_d5["move_label"] == "1... d5"
     assert st_e4["board_svg"] != st_d5["board_svg"]
+    assert st_e4["board_svg_data_uri"].startswith("data:image/svg+xml;base64,")
+    assert st_d5["board_svg_data_uri"].startswith("data:image/svg+xml;base64,")
     assert "no computer evaluation" in st_d5["move_note"].lower()
+    for mv in cc_moves:
+        mv_state = select_board_move_state(cc_moves, selected_ply=mv["ply"])
+        assert mv_state["board_svg"].startswith("<svg")
+        assert mv_state["board_svg_data_uri"].startswith("data:image/svg+xml;base64,")
 
 
 def test_tab1_copy_is_jargon_free_for_all_demos(bundle, live_maia):
@@ -515,15 +658,29 @@ def test_streamlit_app_interactive_move_clicks_and_tab_separation():
     assert not at.exception
     assert at.session_state["interactive_selected_ply"] == expected_ply
 
-    # Confirm Tab 1 has zero technical jargon in rendered text widgets.
+    # Confirm Tab 1 renders boards as base64 <img> (NEVER raw inline <svg> in st.html).
     tab1 = at.tabs[0]
+    tab1_html_blocks = [str(h.value) for h in tab1.html]
+    tab1_html_joined = "\n".join(tab1_html_blocks)
+    assert "data:image/svg+xml;base64," in tab1_html_joined
+    assert "<svg" not in tab1_html_joined.lower()
+
+    # Strip tags from Tab 1 HTML (excluding <style>) and check all Tab 1 copy + sidebar are jargon-free.
+    visible_html = " ".join(
+        re.sub(r"<[^>]+>", " ", re.sub(r"<style.*?</style>", " ", blk, flags=re.S | re.I))
+        for blk in tab1_html_blocks
+    )
+    sidebar_html = " ".join(
+        re.sub(r"<[^>]+>", " ", str(h.value)) for h in at.sidebar.html
+    )
     tab1_blob = " ".join(
         [str(m.value) for m in tab1.markdown]
         + [str(c.value) for c in tab1.caption]
         + [str(w.value) for w in tab1.warning]
         + [str(i.value) for i in tab1.info]
+        + [visible_html, sidebar_html]
     )
-    assert _TAB1_FORBIDDEN_RE.search(tab1_blob) is None, f"Jargon leaked into Tab 1: {tab1_blob}"
+    assert _TAB1_FORBIDDEN_RE.search(tab1_blob) is None, f"Jargon leaked into Tab 1: {_TAB1_FORBIDDEN_RE.search(tab1_blob).group(0)!r}"
 
     # Confirm Tab 2 holds the technical stats, Elo mapping, and sensitivity results.
     tab2 = at.tabs[1]
@@ -537,6 +694,44 @@ def test_streamlit_app_interactive_move_clicks_and_tab_separation():
     assert "log-odds" in tab2_blob.lower()
     assert "experimental / out-of-distribution" in tab2_blob.lower()
     assert "sensitivity" in tab2_blob.lower()
+
+
+def test_streamlit_app_chesscom_1405_clock_only_ui():
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(REPO_ROOT / "app.py"), default_timeout=30).run()
+    assert not at.exception
+
+    # Load a ~1405 Chess.com Rapid clock-only game directly into session state.
+    at.session_state["active_pgn"] = _CHESSCOM_1405_RAPID_PGN
+    at.session_state["active_target_user"] = "RapidPlayer1405"
+    at.session_state["active_source_label"] = "Chess.com lookup: RapidPlayer1405 (1 game, rapid)"
+    at.session_state["active_source"] = "chesscom"
+    at.session_state["active_allow_missing_eval"] = True
+    at.session_state["active_max_games"] = 5
+    at.run(timeout=30)
+    assert not at.exception
+    assert not at.error
+
+    tab1_html = "\n".join(str(h.value) for h in at.tabs[0].html)
+    assert "~1405 Chess.com → ~1711 est. Lichess" in tab1_html
+    assert "Clock-Only Pacing Score" in tab1_html
+    assert "No Computer Eval" not in tab1_html
+    assert "Needs Computer Eval" not in tab1_html
+    assert "data:image/svg+xml;base64," in tab1_html
+    assert "<svg" not in tab1_html.lower()
+    assert "1500–2000 player" not in tab1_html
+    assert "Opening Pace" in tab1_html
+    assert "Middlegame Pace" in tab1_html
+    assert "Endgame Pace" in tab1_html
+    assert "Time-Trouble Habits" in tab1_html
+
+    # Clicking a deepest-think jump button updates the interactive board cleanly.
+    deep_btn = next(b for b in at.button if (b.key or "").startswith("deep_jump_"))
+    expected_ply = int(deep_btn.key.split("_")[-2])
+    deep_btn.click().run(timeout=30)
+    assert not at.exception
+    assert at.session_state["interactive_selected_ply"] == expected_ply
 
 
 # ---------------------------------------------------------------------------

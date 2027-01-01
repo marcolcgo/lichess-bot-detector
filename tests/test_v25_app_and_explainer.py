@@ -4,6 +4,7 @@ board SVG rendering, PGN edge cases, Lichess API errors, CLI, and Streamlit app.
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 import sys
 from unittest.mock import MagicMock
@@ -17,9 +18,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.cli import main as cli_main  # noqa: E402
 from src.v25_explainer import (  # noqa: E402
+    ANTIQUE_BOARD_COLORS,
     build_plain_english_report,
     format_plain_english_cli,
     render_move_board_svg,
+    svg_to_data_uri,
 )
 from src.v25_features import MaiaDivergenceScorer  # noqa: E402
 from src.v25_inference import (  # noqa: E402
@@ -228,6 +231,22 @@ def test_render_move_board_svg_orientations_castling_and_promotion():
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
             "e2e5",
         )
+
+    # Antique wooden tournament palette & base64 data URI helper.
+    for color_hex in (
+        ANTIQUE_BOARD_COLORS["square light"],
+        ANTIQUE_BOARD_COLORS["square dark"],
+        ANTIQUE_BOARD_COLORS["margin"],
+        ANTIQUE_BOARD_COLORS["square light lastmove"],
+        ANTIQUE_BOARD_COLORS["coord"],
+    ):
+        assert color_hex in svg_w, f"Missing antique color {color_hex} in rendered SVG"
+
+    uri = svg_to_data_uri(svg_w)
+    assert uri.startswith("data:image/svg+xml;base64,")
+    decoded = base64.b64decode(uri.split(",", 1)[1]).decode("utf-8")
+    assert decoded.startswith("<svg") and "xmlns=" in decoded
+    assert svg_to_data_uri("") == ""
 
 
 # ---------------------------------------------------------------------------

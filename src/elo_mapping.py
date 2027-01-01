@@ -350,6 +350,80 @@ def map_chesscom_to_lichess_elo(
     }
 
 
+def _is_finite_number(val: Any) -> bool:
+    """Return True when ``val`` can be parsed as a finite float."""
+    try:
+        return val is not None and bool(np.isfinite(float(val)))
+    except (TypeError, ValueError):
+        return False
+
+
+def format_rating_pill(
+    elo_mapping: dict[str, Any],
+    fallback_band_label: str = "similarly rated",
+) -> str:
+    """Format a single consistent rating pill from ``elo_mapping``.
+
+    Reads ``raw_mean_elo`` and ``mapped_mean_elo`` from the exact same mapping
+    dictionary so Chess.com lookups never accidentally print ``1405 -> 1405``
+    when the mapped Lichess rating differs (e.g., ``1711``).
+    """
+    raw_elo = elo_mapping.get("raw_mean_elo")
+    mapped_elo = elo_mapping.get("mapped_mean_elo")
+    is_ood = bool(elo_mapping.get("is_out_of_distribution", False))
+
+    if is_ood and _is_finite_number(raw_elo) and _is_finite_number(mapped_elo):
+        return f"~{round(float(raw_elo))} Chess.com → ~{round(float(mapped_elo))} est. Lichess"
+
+    # For native Lichess / generic PGN games, raw and mapped ratings are identical.
+    if _is_finite_number(raw_elo):
+        return f"~{round(float(raw_elo))} Elo ({fallback_band_label})"
+    if _is_finite_number(mapped_elo):
+        return f"~{round(float(mapped_elo))} Elo ({fallback_band_label})"
+    return str(fallback_band_label)
+
+
+def build_peer_context(
+    elo_mapping: dict[str, Any],
+    band_label: str,
+) -> dict[str, str]:
+    """Build platform-aware peer comparison wording anchored to the player's real rating.
+
+    Why this matters:
+    A ~1405 Chess.com Rapid player maps to ~1711 Lichess under our Elo curve, which
+    puts them inside the frozen v2.5 ``1500-2000`` Lichess band. Calling them "a
+    1500–2000 player" on Tab 1 confuses users — instead we anchor wording to their
+    actual Chess.com Elo while transparently noting the Lichess peer benchmark.
+    """
+    rating_pill = format_rating_pill(elo_mapping, fallback_band_label=band_label)
+    raw_elo = elo_mapping.get("raw_mean_elo")
+    mapped_elo = elo_mapping.get("mapped_mean_elo")
+    is_ood = bool(elo_mapping.get("is_out_of_distribution", False))
+
+    if is_ood and _is_finite_number(raw_elo) and _is_finite_number(mapped_elo):
+        raw_r = round(float(raw_elo))
+        map_r = round(float(mapped_elo))
+        # Round the Lichess peer benchmark to the nearest 10 Elo for crisp readability.
+        map_r10 = int(round(map_r / 10.0) * 10)
+        return {
+            "rating_pill": rating_pill,
+            "player_desc": f"a ~{raw_r} Chess.com player",
+            "player_with_benchmark": (
+                f"a ~{raw_r} Chess.com player (benchmarked against ~{map_r10} Lichess peers)"
+            ),
+            "peers_short": f"~{raw_r} Chess.com players (~{map_r10} Lichess eq.)",
+            "typical_human": f"Typical ~{raw_r} Chess.com peer (~{map_r10} Lichess eq.)",
+        }
+
+    return {
+        "rating_pill": rating_pill,
+        "player_desc": f"a {band_label} player",
+        "player_with_benchmark": f"a {band_label} player",
+        "peers_short": f"{band_label} players",
+        "typical_human": f"Typical {band_label} human",
+    }
+
+
 # ---------------------------------------------------------------------------
 # Optional User-Supplied Calibration / Fine-Tuning Hooks (Zero Fabricated Labels)
 # ---------------------------------------------------------------------------

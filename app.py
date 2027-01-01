@@ -1,4 +1,4 @@
-"""Chess BOT Detector (v2.5) — Chess-player-friendly Streamlit web app.
+"""Chess BOT Detector (v2.5) — Antique chess-club themed Streamlit web app.
 
 Run locally:
     streamlit run app.py
@@ -27,6 +27,7 @@ from src.elo_mapping import (
 from src.v25_explainer import (
     build_plain_english_report,
     select_board_move_state,
+    svg_to_data_uri,
 )
 from src.v25_inference import (
     LichessAPIError,
@@ -42,6 +43,336 @@ st.set_page_config(
     page_icon="♟️",
     layout="wide",
 )
+
+
+# ---------------------------------------------------------------------------
+# Antique Glossy Chess-Club Theme & Board Rendering Helpers
+# ---------------------------------------------------------------------------
+
+_CLUB_CSS = """
+<style>
+  :root {
+    --club-bg: #141210;
+    --club-surface: #1e1a17;
+    --club-surface-top: rgba(46, 38, 30, 0.96);
+    --club-surface-bot: rgba(23, 19, 16, 0.98);
+    --club-ivory: #ece4d4;
+    --club-muted: #bfb29a;
+    --club-dim: #9a8d76;
+    --club-gold: #c8a258;
+    --club-gold-soft: rgba(200, 162, 88, 0.28);
+    --club-emerald: #3d9b72;
+    --club-amber: #d49a3a;
+    --club-crimson: #c94a4a;
+  }
+
+  .stApp {
+    background:
+      radial-gradient(ellipse at 18% 0%, rgba(126, 92, 48, 0.16) 0%, transparent 48%),
+      radial-gradient(ellipse at 85% 6%, rgba(84, 58, 32, 0.12) 0%, transparent 42%),
+      var(--club-bg);
+    color: var(--club-ivory);
+  }
+
+  /* Classic tournament serif headings paired with clean sans body text */
+  .stApp h1, .stApp h2, .stApp h3, .club-serif {
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", serif !important;
+    color: var(--club-ivory);
+    letter-spacing: 0.01em;
+  }
+
+  .stApp h1 {
+    font-size: 2.25rem;
+    font-weight: 700;
+    color: #f3ead8;
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.55);
+  }
+
+  .stApp h2, .stApp h3 {
+    color: #eadfc8;
+  }
+
+  /* Glossy dark walnut/obsidian card surface with subtle antique brass trim */
+  .club-card {
+    background: linear-gradient(180deg, var(--club-surface-top) 0%, var(--club-surface-bot) 100%);
+    border: 1px solid var(--club-gold-soft);
+    border-radius: 12px;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 236, 194, 0.14),
+      0 10px 26px rgba(0, 0, 0, 0.45);
+    color: var(--club-ivory);
+  }
+
+  .club-verdict-card {
+    padding: 20px 24px;
+    margin: 14px 0 18px 0;
+  }
+
+  .club-signal-card {
+    padding: 16px 18px 16px 18px;
+    min-height: 224px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    margin-bottom: 10px;
+  }
+
+  .club-phase-card {
+    padding: 14px 16px;
+    text-align: left;
+    margin-bottom: 8px;
+  }
+
+  .club-standout-card {
+    padding: 12px 14px;
+    margin-bottom: 8px;
+  }
+
+  .club-move-note {
+    padding: 13px 16px;
+    margin-top: 10px;
+    border-left: 4px solid var(--club-gold);
+    font-size: 0.93rem;
+    line-height: 1.5;
+    color: var(--club-ivory);
+  }
+
+  .club-pill {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+
+  .club-meta-pill {
+    display: inline-block;
+    font-size: 0.86rem;
+    color: #e6dac4;
+    background: rgba(20, 17, 14, 0.78);
+    border: 1px solid rgba(200, 162, 88, 0.30);
+    padding: 5px 12px;
+    border-radius: 999px;
+  }
+
+  .club-gauge-track {
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: rgba(255, 248, 232, 0.09);
+    overflow: hidden;
+    border: 1px solid rgba(200, 162, 88, 0.16);
+    margin: 6px 0 4px 0;
+  }
+
+  .club-gauge-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+
+  /* Dark beveled wooden frame around every base64 SVG chess board */
+  .chess-board-wrap {
+    display: flex;
+    justify-content: center;
+    margin: 4px 0 10px 0;
+  }
+
+  .chess-board-frame {
+    background: linear-gradient(145deg, #2d2219 0%, #17120e 100%);
+    border: 2px solid rgba(200, 162, 88, 0.42);
+    border-radius: 10px;
+    padding: 8px;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 232, 186, 0.20),
+      0 14px 32px rgba(0, 0, 0, 0.62);
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .chess-board-img {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: 4px;
+  }
+
+  .club-sidebar-note {
+    background: linear-gradient(180deg, rgba(38, 31, 25, 0.92) 0%, rgba(22, 18, 15, 0.96) 100%);
+    border: 1px solid rgba(200, 162, 88, 0.26);
+    border-left: 3px solid var(--club-gold);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 0.84rem;
+    line-height: 1.48;
+    color: var(--club-muted);
+  }
+
+  .club-tip-line {
+    font-size: 0.83rem;
+    color: var(--club-dim);
+    text-align: center;
+    padding: 10px 14px;
+    margin-top: 18px;
+    border-top: 1px solid rgba(200, 162, 88, 0.16);
+  }
+
+  /* Sidebar polish */
+  section[data-testid="stSidebar"] {
+    background: linear-gradient(180deg, #191512 0%, #120f0d 100%);
+    border-right: 1px solid rgba(200, 162, 88, 0.22);
+  }
+
+  /* Subtle antique-brass tabs */
+  button[data-baseweb="tab"] {
+    font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif !important;
+    font-size: 0.98rem !important;
+    color: var(--club-muted) !important;
+  }
+  button[data-baseweb="tab"][aria-selected="true"] {
+    color: #f3e4be !important;
+  }
+
+  /* Clean button polish (subtle bevel & gold hover) */
+  div[data-testid="stButton"] > button {
+    border-radius: 8px;
+    border: 1px solid rgba(200, 162, 88, 0.26);
+    transition: border-color 0.15s ease, transform 0.12s ease;
+  }
+  div[data-testid="stButton"] > button:hover {
+    border-color: rgba(200, 162, 88, 0.65);
+  }
+
+  /* Compact highlight styling for built-in example buttons via stable .st-key-* hooks */
+  [class*="st-key-demo_"] button {
+    background: linear-gradient(180deg, rgba(46, 38, 30, 0.95) 0%, rgba(27, 22, 18, 0.98) 100%);
+    border: 1px solid rgba(200, 162, 88, 0.34);
+    color: #f0e6d2;
+    font-weight: 600;
+  }
+
+  /* Keep move buttons crisp & scannable */
+  [class*="st-key-mv_btn_"] button {
+    padding: 0.28rem 0.5rem;
+    min-height: 2.0rem;
+    font-size: 0.88rem;
+  }
+</style>
+"""
+
+_VERDICT_STYLE = {
+    "Flagged": {
+        "accent": "#d05a5a",
+        "pill_bg": "rgba(180, 56, 56, 0.22)",
+        "pill_border": "rgba(214, 96, 96, 0.45)",
+        "emoji": "🚩",
+    },
+    "Borderline (Needs More Games)": {
+        "accent": "#d9a043",
+        "pill_bg": "rgba(212, 154, 58, 0.20)",
+        "pill_border": "rgba(224, 174, 84, 0.45)",
+        "emoji": "⚖️",
+    },
+    "Cleared": {
+        "accent": "#46a97c",
+        "pill_bg": "rgba(61, 155, 114, 0.20)",
+        "pill_border": "rgba(86, 184, 140, 0.42)",
+        "emoji": "✅",
+    },
+}
+
+_SEVERITY_STYLE = {
+    "high": {
+        "fg": "#f0a0a0",
+        "bg": "rgba(185, 58, 58, 0.22)",
+        "border": "rgba(214, 96, 96, 0.42)",
+        "bar": "linear-gradient(90deg, #a63a3a 0%, #d45d5d 100%)",
+    },
+    "medium": {
+        "fg": "#f0ca86",
+        "bg": "rgba(212, 154, 58, 0.20)",
+        "border": "rgba(224, 174, 84, 0.42)",
+        "bar": "linear-gradient(90deg, #9d6f28 0%, #d9a043 100%)",
+    },
+    "low": {
+        "fg": "#9ae0bd",
+        "bg": "rgba(61, 155, 114, 0.20)",
+        "border": "rgba(86, 184, 140, 0.40)",
+        "bar": "linear-gradient(90deg, #2d7857 0%, #46a97c 100%)",
+    },
+    "neutral": {
+        "fg": "#d7ccb6",
+        "bg": "rgba(200, 162, 88, 0.14)",
+        "border": "rgba(200, 162, 88, 0.30)",
+        "bar": "linear-gradient(90deg, #8a6e3b 0%, #c8a258 100%)",
+    },
+}
+
+
+def _inject_club_theme() -> None:
+    """Inject the antique chess-club stylesheet once per rerun."""
+    st.html(_CLUB_CSS)
+
+
+def _render_board_image(
+    svg_markup: str,
+    max_width: int = 400,
+    alt_text: str = "Chess board position",
+    data_uri: str | None = None,
+) -> None:
+    """Render a styled antique board via base64 ``<img>`` so DOMPurify never strips SVG."""
+    uri = data_uri if data_uri else svg_to_data_uri(svg_markup)
+    if not uri:
+        return
+    st.html(
+        f'<div class="chess-board-wrap">'
+        f'<div class="chess-board-frame" style="max-width:{int(max_width)}px;">'
+        f'<img class="chess-board-img" src="{uri}" alt="{escape(alt_text)}" />'
+        f"</div></div>"
+    )
+
+
+def _queue_board_jump(game_id: str, ply: int) -> None:
+    """Schedule a safe cross-game jump applied *before* the game selectbox renders."""
+    st.session_state["pending_board_jump"] = (str(game_id), int(ply))
+
+
+def _render_sidebar_scope_note(maia_status: dict[str, Any]) -> None:
+    """Single compact scope & Chess.com note tucked cleanly into the sidebar."""
+    with st.sidebar:
+        st.markdown("### ♟️ Chess Club Notes")
+        maia_dot = "🟢" if maia_status.get("available", False) else "🟡"
+        maia_line = (
+            "Human-move guide (Maia) is active."
+            if maia_status.get("available", False)
+            else "Human-move guide (Maia) is currently offline."
+        )
+        st.html(
+            f"""
+            <div class="club-sidebar-note">
+              <div style="font-weight:700;color:#ead9b4;margin-bottom:6px;">
+                Model Scope &amp; Chess.com Note
+              </div>
+              <p style="margin:0 0 8px 0;">
+                Trained on Lichess games with clocks and computer evaluations. Treat
+                results as a transparent screening guide for human review, never proof.
+              </p>
+              <p style="margin:0 0 8px 0;">
+                For <strong>Chess.com</strong> lookups, ratings are translated by time
+                control to an estimated Lichess peer level. When computer evals are
+                missing, the report focuses on clock habits and Maia human-move agreement
+                without inventing move scores.
+              </p>
+              <div style="font-size:0.78rem;color:#c9bda6;border-top:1px solid rgba(200,162,88,0.2);padding-top:6px;">
+                {maia_dot} {escape(maia_line)}
+              </div>
+            </div>
+            """
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -78,88 +409,47 @@ def cached_fetch_chesscom(
 
 
 # ---------------------------------------------------------------------------
-# Styling & Tab 1 Helpers (100% Jargon-Free for Chess Players)
+# Tab 1 Components (100% Jargon-Free for Chess Players)
 # ---------------------------------------------------------------------------
-
-_VERDICT_STYLE = {
-    "Flagged": {"accent": "#dc2626", "bg": "#fef2f2", "border": "#fca5a5", "emoji": "🚩"},
-    "Borderline (Needs More Games)": {
-        "accent": "#d97706",
-        "bg": "#fffbeb",
-        "border": "#fcd34d",
-        "emoji": "⚖️",
-    },
-    "Cleared": {"accent": "#059669", "bg": "#ecfdf5", "border": "#6ee7b7", "emoji": "✅"},
-}
-
-_SEVERITY_COLOR = {
-    "high": ("#b91c1c", "#fee2e2"),
-    "medium": ("#b45309", "#fef3c7"),
-    "low": ("#047857", "#d1fae5"),
-    "neutral": ("#4b5563", "#f3f4f6"),
-}
 
 
 def _render_verdict_card(report: dict[str, Any]) -> None:
-    """Render the dynamic verdict summary card with optional OOD / limited-mode badges."""
+    """Render a clean, confident dark walnut verdict card using consistent Elo display."""
     verdict = report["verdict"]
     st_cfg = _VERDICT_STYLE.get(verdict, _VERDICT_STYLE["Cleared"])
-    elo_mapping = report.get("elo_mapping") or {}
-    elo_val = report.get("mean_elo")
-    raw_elo = elo_mapping.get("raw_mean_elo")
-
-    if elo_mapping.get("is_out_of_distribution") and raw_elo is not None and pd.notna(raw_elo):
-        elo_txt = f"~{round(float(raw_elo))} Chess.com → ~{round(float(elo_val))} est. Lichess"
-    elif elo_val is not None and pd.notna(elo_val):
-        elo_txt = f"~{round(float(elo_val))} Elo ({report['elo_band_label']})"
-    else:
-        elo_txt = report["elo_band_label"]
-
+    # Single source of truth computed from elo_mapping (prevents raw->raw display bugs).
+    elo_txt = str(report.get("rating_display") or report["elo_band_label"])
     n_g = int(report["n_games_used"])
     g_word = "game" if n_g == 1 else "games"
     score_pct = int(round(float(report["display_score"]) * 100))
     thr_pct = int(round(float(report["threshold_used"]) * 100))
+    is_limited = bool(report.get("is_limited_eval", False))
 
-    badge_pills: list[str] = []
-    if elo_mapping.get("ood_badge"):
-        badge_pills.append(
-            '<span style="font-size:0.78rem;font-weight:700;color:#9a3412;'
-            'background:#ffedd5;border:1px solid #fdba74;padding:3px 9px;border-radius:999px;">'
-            f'{escape(str(elo_mapping["ood_badge"]))}</span>'
+    if is_limited:
+        score_label = f"Clock-Only Pacing Score: <strong>{score_pct}%</strong>"
+        mode_tag = (
+            '<span class="club-pill" style="color:#e6d09c;background:rgba(200,162,88,0.14);'
+            'border-color:rgba(200,162,88,0.34);margin-left:8px;">Clock-Only Screen</span>'
         )
-    if elo_mapping.get("limited_eval_badge"):
-        badge_pills.append(
-            '<span style="font-size:0.78rem;font-weight:700;color:#3730a3;'
-            'background:#e0e7ff;border:1px solid #a5b4fc;padding:3px 9px;border-radius:999px;">'
-            f'{escape(str(elo_mapping["limited_eval_badge"]))}</span>'
+    else:
+        score_label = (
+            f"Engine-like score: <strong>{score_pct}%</strong> "
+            f"(review cutoff: {thr_pct}%)"
         )
-    badges_html = (
-        f'<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">{"".join(badge_pills)}</div>'
-        if badge_pills
-        else ""
-    )
+        mode_tag = ""
 
     html = f"""
-    <div style="
-        background:{st_cfg['bg']};
-        border:1px solid {st_cfg['border']};
-        border-left:6px solid {st_cfg['accent']};
-        border-radius:10px;
-        padding:18px 22px;
-        margin:12px 0 18px 0;
-        color:#111827;
-        font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-    ">
-      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-        <div style="font-size:1.35rem;font-weight:700;color:{st_cfg['accent']};">
-          {st_cfg['emoji']} {escape(verdict)} — {escape(report['player'])}
+    <div class="club-card club-verdict-card" style="border-left:6px solid {st_cfg['accent']};">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+        <div class="club-serif" style="font-size:1.48rem;font-weight:700;color:{st_cfg['accent']};display:flex;align-items:center;flex-wrap:wrap;gap:4px;">
+          <span>{st_cfg['emoji']} {escape(verdict)} &mdash; {escape(report['player'])}</span>
+          {mode_tag}
         </div>
-        <div style="font-size:0.9rem;color:#374151;background:#ffffff;padding:4px 10px;border-radius:999px;border:1px solid #e5e7eb;">
-          {escape(elo_txt)} &nbsp;·&nbsp; {n_g} {g_word} &nbsp;·&nbsp; Engine-like score: <strong>{score_pct}%</strong> (review cutoff: {thr_pct}%)
+        <div class="club-meta-pill">
+          {escape(elo_txt)} &nbsp;&middot;&nbsp; {n_g} {g_word} &nbsp;&middot;&nbsp; {score_label}
         </div>
       </div>
-      {badges_html}
-      <p style="margin:10px 0 0 0;font-size:1.0rem;line-height:1.5;color:#1f2937;">
+      <p style="margin:12px 0 0 0;font-size:1.02rem;line-height:1.58;color:#ece4d4;">
         {escape(report['explanation'])}
       </p>
     </div>
@@ -168,95 +458,375 @@ def _render_verdict_card(report: dict[str, Any]) -> None:
 
 
 def _render_signal_cards(signals: list[dict[str, Any]]) -> None:
-    """Render the 3-signal visual breakdown side by side with intuitive gauges."""
-    cols = st.columns(3, gap="medium")
+    """Render ONLY active signal cards dynamically; every piece lives inside one card."""
+    if not signals:
+        return
+
+    cols = st.columns(len(signals), gap="medium") if len(signals) > 1 else [st.container()]
     for col, sig in zip(cols, signals):
-        fg, bg = _SEVERITY_COLOR.get(sig["severity"], _SEVERITY_COLOR["neutral"])
+        sv = _SEVERITY_STYLE.get(sig.get("severity", "neutral"), _SEVERITY_STYLE["neutral"])
+        gauge_pct = max(0, min(100, int(round(float(sig.get("gauge_pct", 0))))))
+        gauge_lbl = str(sig.get("gauge_label") or "Signal strength")
         with col:
             st.html(
                 f"""
-                <div style="
-                    border:1px solid #e5e7eb;
-                    border-radius:10px;
-                    padding:14px 16px 6px 16px;
-                    background:#ffffff;
-                    color:#111827;
-                    font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-                ">
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
-                    <span style="font-weight:700;font-size:0.98rem;">{escape(sig['title'])}</span>
-                    <span style="font-size:0.78rem;font-weight:600;color:{fg};background:{bg};padding:2px 8px;border-radius:999px;white-space:nowrap;">
-                      {escape(sig['badge'])}
-                    </span>
+                <div class="club-card club-signal-card">
+                  <div>
+                    <div style="margin-bottom:8px;">
+                      <span class="club-pill" style="color:{sv['fg']};background:{sv['bg']};border-color:{sv['border']};">
+                        {escape(sig['badge'])}
+                      </span>
+                    </div>
+                    <div class="club-serif" style="font-size:1.12rem;font-weight:700;color:#f2e7d2;line-height:1.28;margin-bottom:10px;width:100%;">
+                      {escape(sig['title'])}
+                    </div>
+                    <div style="font-size:0.9rem;color:#ece4d4;line-height:1.45;margin-bottom:4px;">
+                      <strong style="color:#d9c28f;">Player:</strong> {escape(sig['player_metric_label'])}
+                    </div>
+                    <div style="font-size:0.83rem;color:#b8aa90;line-height:1.42;margin-bottom:10px;">
+                      {escape(sig['peer_metric_label'])}
+                    </div>
                   </div>
-                  <div style="font-size:0.86rem;color:#111827;margin-bottom:2px;">
-                    <strong>Player:</strong> {escape(sig['player_metric_label'])}
-                  </div>
-                  <div style="font-size:0.82rem;color:#6b7280;margin-bottom:6px;">
-                    {escape(sig['peer_metric_label'])}
+                  <div>
+                    <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:#bfb29a;">
+                      <span>{escape(gauge_lbl)}</span>
+                      <span style="font-weight:700;color:#eadfc8;">{gauge_pct}%</span>
+                    </div>
+                    <div class="club-gauge-track">
+                      <div class="club-gauge-fill" style="width:{gauge_pct}%;background:{sv['bar']};"></div>
+                    </div>
+                    <div style="font-size:0.84rem;color:#c9bda6;line-height:1.45;margin-top:8px;">
+                      {escape(sig['summary'])}
+                    </div>
                   </div>
                 </div>
                 """
             )
-            st.progress(max(0.0, min(1.0, float(sig["gauge_pct"]) / 100.0)))
-            st.caption(sig["summary"])
 
 
-def _render_per_game_timeline(per_game: list[dict[str, Any]]) -> None:
-    """Show a clean per-game table and score chart for multi-game lookups."""
-    if len(per_game) <= 1:
+def _fmt_sec(val: Any) -> str:
+    try:
+        f = float(val)
+        return f"{f:.1f}s" if pd.notna(f) else "—"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _render_clock_deep_dive(report: dict[str, Any]) -> None:
+    """Deep plain-English clock breakdown: phases, time trouble, rhythm & deepest thinks."""
+    ci = report.get("clock_insights") or {}
+    phases = ci.get("phases") or {}
+    if not phases:
         return
 
-    st.subheader("Game-by-Game Timeline")
+    tc_labels = ci.get("tc_labels") or []
+    tc_note = f" ({', '.join(tc_labels)})" if tc_labels else ""
+    st.subheader(f"Clock & Pacing Deep Dive{tc_note}")
+
+    p_cols = st.columns(3, gap="medium")
+    for col, (p_key, p_title, p_sub) in zip(
+        p_cols,
+        (
+            ("opening", "Opening Pace", "Moves 1–8"),
+            ("middlegame", "Middlegame Pace", "Moves 9–30"),
+            ("endgame", "Endgame Pace", "Move 31+"),
+        ),
+    ):
+        pdata = phases.get(p_key) or {}
+        n_mv = int(pdata.get("n_moves", 0))
+        with col:
+            if n_mv > 0:
+                avg_s = _fmt_sec(pdata.get("mean_sec"))
+                med_s = _fmt_sec(pdata.get("median_sec"))
+                detail = f"Typical: {med_s} &middot; {n_mv} moves"
+            else:
+                avg_s = "—"
+                detail = "No moves reached this phase"
+            st.html(
+                f"""
+                <div class="club-card club-phase-card">
+                  <div style="font-size:0.75rem;text-transform:uppercase;letter-spacing:0.06em;color:#c8a258;font-weight:700;">
+                    {escape(p_title)} &middot; <span style="color:#9a8d76;font-weight:500;">{escape(p_sub)}</span>
+                  </div>
+                  <div class="club-serif" style="font-size:1.55rem;font-weight:700;color:#f3e9d6;margin:4px 0 2px 0;">
+                    {avg_s} <span style="font-size:0.84rem;font-family:sans-serif;color:#bfb29a;font-weight:400;">avg/move</span>
+                  </div>
+                  <div style="font-size:0.82rem;color:#b8aa90;">{detail}</div>
+                </div>
+                """
+            )
+
+    tt_info = ci.get("time_trouble") or {}
+    cons = ci.get("consistency") or {}
+    c_left, c_right = st.columns(2, gap="medium")
+    with c_left:
+        n_low = int(tt_info.get("n_low_time_moves", 0))
+        n_games = int(tt_info.get("n_games", 1))
+        g_low = int(tt_info.get("games_with_time_trouble", 0))
+        min_clk = tt_info.get("min_clk_sec")
+        low_med = tt_info.get("low_time_median_sec")
+        norm_med = tt_info.get("normal_time_median_sec")
+        if n_low > 0:
+            pct_low = round(float(tt_info.get("pct_low_time_moves", 0.0)) * 100)
+            pace_shift = ""
+            if pd.notna(low_med) and pd.notna(norm_med):
+                pace_shift = f" Moves under 30s took {low_med:.1f}s typical vs. {norm_med:.1f}s earlier."
+            tt_body = (
+                f"Reached under 30 seconds in <strong>{g_low} of {n_games}</strong> game(s) "
+                f"({n_low} moves, {pct_low}% of all turns; lowest clock {_fmt_sec(min_clk)}).{pace_shift}"
+            )
+        else:
+            lowest_txt = f" Lowest clock seen: {_fmt_sec(min_clk)}." if pd.notna(min_clk) else ""
+            tt_body = (
+                f"Never dipped under 30 seconds across {n_games} game(s) — comfortable clock management.{lowest_txt}"
+            )
+        st.html(
+            f"""
+            <div class="club-card club-phase-card">
+              <div style="font-size:0.75rem;text-transform:uppercase;letter-spacing:0.06em;color:#d49a3a;font-weight:700;margin-bottom:4px;">
+                Time-Trouble Habits (&lt;30s Left)
+              </div>
+              <div style="font-size:0.9rem;color:#ece4d4;line-height:1.48;">{tt_body}</div>
+            </div>
+            """
+        )
+
+    with c_right:
+        ov_med = _fmt_sec(cons.get("overall_median_sec"))
+        fast_s = _fmt_sec(cons.get("fastest_move_sec"))
+        slow_s = _fmt_sec(cons.get("slowest_move_sec"))
+        g_min = cons.get("per_game_mean_min")
+        g_max = cons.get("per_game_mean_max")
+        pct_over15 = round(float(cons.get("frac_over_15s", 0.0)) * 100) if pd.notna(cons.get("frac_over_15s")) else 0
+        span_txt = (
+            f" Average pace across games ranged from {_fmt_sec(g_min)} to {_fmt_sec(g_max)}/move."
+            if int(tt_info.get("n_games", 1)) > 1 and pd.notna(g_min) and pd.notna(g_max)
+            else ""
+        )
+        st.html(
+            f"""
+            <div class="club-card club-phase-card">
+              <div style="font-size:0.75rem;text-transform:uppercase;letter-spacing:0.06em;color:#46a97c;font-weight:700;margin-bottom:4px;">
+                Pacing Rhythm &amp; Range
+              </div>
+              <div style="font-size:0.9rem;color:#ece4d4;line-height:1.48;">
+                Typical move took <strong>{ov_med}</strong> (range {fast_s} to {slow_s};
+                {pct_over15}% of moves took 15s+).{span_txt}
+              </div>
+            </div>
+            """
+        )
+
+    deep_thinks = ci.get("deepest_thinks") or []
+    if deep_thinks:
+        st.markdown("**Longest \"Deep Think\" Moments** *(click to jump straight to the board)*")
+        d_cols = st.columns(min(len(deep_thinks), 5), gap="small")
+        for idx, d in enumerate(deep_thinks[:5]):
+            with d_cols[idx]:
+                btn_lbl = f"⏱ {d['move_label']} · {d['think_time_sec']:.1f}s"
+                if st.button(
+                    btn_lbl,
+                    key=f"deep_jump_{d['game_id']}_{d['ply']}_{idx}",
+                    use_container_width=True,
+                ):
+                    _queue_board_jump(d["game_id"], int(d["ply"]))
+                    st.rerun()
+                st.caption(f"{d['phase']} vs {d['opponent'] or 'opp'}")
+
+
+def _render_positional_maia_highlights(report: dict[str, Any]) -> None:
+    """Show most surprising vs. most natural Maia choices when %eval is absent."""
+    pm = report.get("positional_maia") or {}
+    if not report.get("is_limited_eval") or not pm.get("available"):
+        return
+
+    surp = pm.get("most_surprising_moves") or []
+    nat = pm.get("most_natural_moves") or []
+    if not surp and not nat:
+        return
+
+    st.subheader("Maia Positional Spotlight (Natural vs. Surprising Moves)")
+    col_s, col_n = st.columns(2, gap="medium")
+
+    with col_s:
+        st.markdown("**Most Surprising Choices** *(rare for rating peers)*")
+        for idx, m in enumerate(surp):
+            pct = round(float(m["maia_prob"]) * 100)
+            top_txt = (
+                f"Peers favored **{m['maia_top_san']}** ({round(float(m['maia_top_prob']) * 100)}%)"
+                if m.get("maia_top_san") and pd.notna(m.get("maia_top_prob"))
+                else "Uncommon peer choice"
+            )
+            st.html(
+                f"""
+                <div class="club-card club-standout-card" style="border-left:3px solid #d49a3a;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <strong class="club-serif" style="font-size:1.0rem;">{escape(m['move_label'])}</strong>
+                    <span class="club-pill" style="color:#f0ca86;background:rgba(212,154,58,0.18);border-color:rgba(224,174,84,0.38);">
+                      {pct}% human likely
+                    </span>
+                  </div>
+                  <div style="font-size:0.83rem;color:#bfb29a;margin-top:4px;">
+                    {escape(top_txt.replace('**', ''))} &middot; {_fmt_sec(m.get('think_time_sec'))} think &middot; vs {escape(m.get('opponent') or 'opp')}
+                  </div>
+                </div>
+                """
+            )
+            if st.button(
+                f"Inspect {m['move_label']} on board",
+                key=f"pm_surp_{m['game_id']}_{m['ply']}_{idx}",
+                use_container_width=True,
+            ):
+                _queue_board_jump(m["game_id"], int(m["ply"]))
+                st.rerun()
+
+    with col_n:
+        st.markdown("**Most Natural Choices** *(strong human instincts)*")
+        for idx, m in enumerate(nat):
+            pct = round(float(m["maia_prob"]) * 100)
+            rank_lbl = f"#{int(m['maia_rank'])} human choice" if m.get("maia_rank") else "High peer match"
+            st.html(
+                f"""
+                <div class="club-card club-standout-card" style="border-left:3px solid #46a97c;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                    <strong class="club-serif" style="font-size:1.0rem;">{escape(m['move_label'])}</strong>
+                    <span class="club-pill" style="color:#9ae0bd;background:rgba(61,155,114,0.18);border-color:rgba(86,184,140,0.38);">
+                      {pct}% human likely
+                    </span>
+                  </div>
+                  <div style="font-size:0.83rem;color:#bfb29a;margin-top:4px;">
+                    {escape(rank_lbl)} &middot; {_fmt_sec(m.get('think_time_sec'))} think &middot; vs {escape(m.get('opponent') or 'opp')}
+                  </div>
+                </div>
+                """
+            )
+            if st.button(
+                f"Inspect {m['move_label']} on board",
+                key=f"pm_nat_{m['game_id']}_{m['ply']}_{idx}",
+                use_container_width=True,
+            ):
+                _queue_board_jump(m["game_id"], int(m["ply"]))
+                st.rerun()
+
+
+def _render_per_game_snapshot(report: dict[str, Any]) -> None:
+    """Rich per-game snapshot table shown for both single- and multi-game lookups."""
+    per_game = report.get("per_game") or []
+    if not per_game:
+        return
+
+    is_limited = bool(report.get("is_limited_eval", False))
+    st.subheader("Per-Game Snapshot")
+
     rows = []
     for idx, g in enumerate(per_game, start=1):
-        crit_p = f"{g['crit_cpl_mean'] / 100.0:.2f} pawns" if pd.notna(g["crit_cpl_mean"]) else "n/a"
-        u1 = f"{round(g['frac_moves_under_1s'] * 100)}%" if pd.notna(g["frac_moves_under_1s"]) else "n/a"
-        mp = f"{round(g['maia_mean_prob'] * 100)}%" if pd.notna(g["maia_mean_prob"]) else "n/a"
-        rows.append(
-            {
-                "Game": f"#{idx} ({g['game_id']})",
-                "Color": g["color"].title(),
-                "Opponent": g["opponent"],
-                "Est. Elo": round(g["player_elo"]) if pd.notna(g["player_elo"]) else None,
-                "Time Control": g["time_control"],
-                "Engine-Like Score": round(float(g["bot_score"]), 3),
-                "Moves <1s": u1,
-                "Avg Pawn Loss (Key Turns)": crit_p,
-                "Human Move Match %": mp,
-            }
-        )
+        opp_elo = g.get("opponent_elo")
+        opp_txt = f"{g['opponent']} ({round(float(opp_elo))})" if pd.notna(opp_elo) else str(g["opponent"])
+        avg_t = _fmt_sec(g.get("avg_think_sec"))
+        row: dict[str, Any] = {
+            "Game": f"#{idx}",
+            "Time Control": g.get("time_control_display") or g.get("time_control", ""),
+            "Side": g["color"].title(),
+            "Opponent": opp_txt,
+            "Result": g.get("player_result_label") or g.get("result", ""),
+            "Moves": int(g.get("n_moves_total") or g.get("n_moves_post_open", 0)),
+            "Avg Think": avg_t,
+            "Longest Think": g.get("longest_think_label", "n/a"),
+        }
+        if is_limited:
+            pm_n = int(g.get("positional_maia_n_scored", 0))
+            if pm_n > 0 and pd.notna(g.get("positional_maia_top3_rate")):
+                row["Maia Top-3 Match"] = f"{round(float(g['positional_maia_top3_rate']) * 100)}%"
+            else:
+                row["Maia Top-3 Match"] = "—"
+            row["Moves <30s"] = int(g.get("low_time_moves_lt30", 0))
+        else:
+            crit_p = f"{g['crit_cpl_mean'] / 100.0:.2f}p" if pd.notna(g.get("crit_cpl_mean")) else "n/a"
+            u1 = f"{round(g['frac_moves_under_1s'] * 100)}%" if pd.notna(g.get("frac_moves_under_1s")) else "n/a"
+            mp = f"{round(g['maia_mean_prob'] * 100)}%" if pd.notna(g.get("maia_mean_prob")) else "n/a"
+            row["Engine-Like Score"] = round(float(g["bot_score"]), 3)
+            row["Moves <1s"] = u1
+            row["Avg Pawn Loss"] = crit_p
+            row["Human Move Match"] = mp
+        rows.append(row)
+
     df_view = pd.DataFrame(rows)
-    chart_df = df_view.set_index("Game")[["Engine-Like Score"]]
-    st.bar_chart(chart_df, height=180)
+    if len(per_game) > 1:
+        if is_limited:
+            chart_vals = [
+                {
+                    "Game": f"#{i}",
+                    "Avg Think (s)": round(float(g["avg_think_sec"]), 1) if pd.notna(g.get("avg_think_sec")) else 0.0,
+                }
+                for i, g in enumerate(per_game, start=1)
+            ]
+            st.bar_chart(pd.DataFrame(chart_vals).set_index("Game"), height=175, color="#c8a258")
+        else:
+            chart_vals = [
+                {"Game": f"#{i}", "Engine-Like Score": round(float(g["bot_score"]), 3)}
+                for i, g in enumerate(per_game, start=1)
+            ]
+            st.bar_chart(pd.DataFrame(chart_vals).set_index("Game"), height=175, color="#c8a258")
+
     st.dataframe(df_view, hide_index=True, use_container_width=True)
 
 
 def _render_top_moves(report: dict[str, Any]) -> None:
-    """Render the top 3 standout turning-point moves with responsive SVG chess boards."""
+    """Render standout moves with responsive base64 antique chess boards."""
     moves = report.get("top_moves", [])
     if not moves:
         return
 
-    st.subheader(
-        f"Top {len(moves)} Standout Turning-Point Moves "
+    heading = (
+        f"Top {len(moves)} Standout Moments "
+        f"({report['top_game_id']}, {report['top_game_color'].title()})"
+        if report.get("is_limited_eval")
+        else f"Top {len(moves)} Standout Turning-Point Moves "
         f"({report['top_game_id']}, {report['top_game_color'].title()})"
     )
+    st.subheader(heading)
     cols = st.columns(len(moves), gap="medium")
-    for col, m in zip(cols, moves):
+    for idx, (col, m) in enumerate(zip(cols, moves)):
         with col:
-            if m.get("board_svg"):
-                st.html(
-                    f'<div style="display:flex;justify-content:center;margin-bottom:8px;">'
-                    f'<div style="max-width:360px;width:100%;">{m["board_svg"]}</div></div>'
-                )
-            st.markdown(f"**{m['move_label']}** · `{m['tag']}`")
-            st.write(f"**Move quality:** {m['eval_drop_label']}  \n**Clock:** {m['think_time_label']}")
-            st.caption(m["maia_caption"])
+            _render_board_image(
+                svg_markup=m.get("board_svg", ""),
+                data_uri=m.get("board_svg_data_uri", ""),
+                max_width=340,
+                alt_text=f"Position after {m['move_label']}",
+            )
+            detail_line = (
+                f"<strong>Clock:</strong> {escape(m['think_time_label'])}"
+                if report.get("is_limited_eval")
+                else f"<strong>Move quality:</strong> {escape(m['eval_drop_label'])} &middot; "
+                f"<strong>Clock:</strong> {escape(m['think_time_label'])}"
+            )
+            st.html(
+                f"""
+                <div class="club-card club-standout-card">
+                  <div style="margin-bottom:4px;">
+                    <span class="club-pill" style="color:#e6d09c;background:rgba(200,162,88,0.16);border-color:rgba(200,162,88,0.34);">
+                      {escape(m['tag'])}
+                    </span>
+                  </div>
+                  <div class="club-serif" style="font-size:1.12rem;font-weight:700;color:#f3e9d6;margin:4px 0;">
+                    {escape(m['move_label'])}
+                  </div>
+                  <div style="font-size:0.86rem;color:#ece4d4;margin-bottom:4px;">{detail_line}</div>
+                  <div style="font-size:0.82rem;color:#b8aa90;line-height:1.42;">{escape(m['maia_caption'])}</div>
+                </div>
+                """
+            )
+            if st.button(
+                f"Open {m['move_label']} in Explorer",
+                key=f"top_mv_jump_{m['game_id']}_{m['ply']}_{idx}",
+                use_container_width=True,
+            ):
+                _queue_board_jump(m["game_id"], int(m["ply"]))
+                st.rerun()
 
 
 def _render_interactive_move_board(report: dict[str, Any]) -> None:
-    """Interactive board at the bottom of Tab 1: click any critical or SAN move to jump there."""
+    """Interactive antique board at the bottom of Tab 1: click any standout or SAN move."""
     moves_by_id: dict[str, list[dict[str, Any]]] = report.get("game_moves_by_id") or {}
     if not moves_by_id:
         return
@@ -264,8 +834,8 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
     st.divider()
     st.subheader("Interactive Move Explorer")
     st.caption(
-        "Click any key turning point or move below (like e4 or d5) to update the board, "
-        "highlight the last move, and read a plain-English note."
+        "Click any standout move, deepest think, or move button below (like e4 or d5) "
+        "to update the board, highlight the last move, and read a plain-English note."
     )
 
     per_game = report.get("per_game") or []
@@ -276,13 +846,23 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
     default_gid = report["top_game_id"] if report["top_game_id"] in game_options else game_options[0]
     meta_by_id = {g["game_id"]: g for g in per_game}
 
+    # Apply any cross-game jump request *before* instantiating the selectbox widget.
+    pending_jump = st.session_state.pop("pending_board_jump", None)
+    if pending_jump is not None:
+        j_gid, j_ply = pending_jump
+        if j_gid in game_options:
+            st.session_state["interactive_game_select"] = j_gid
+            st.session_state["interactive_board_sig"] = f"{report['player']}|{j_gid}"
+            st.session_state["interactive_selected_ply"] = int(j_ply)
+
     top_bar_l, top_bar_r = st.columns([3, 1], vertical_alignment="bottom")
     with top_bar_l:
         if len(game_options) > 1:
+            if st.session_state.get("interactive_game_select") not in game_options:
+                st.session_state["interactive_game_select"] = default_gid
             selected_gid = st.selectbox(
                 "Game to explore",
                 options=game_options,
-                index=game_options.index(default_gid),
                 format_func=lambda gid: (
                     f"{gid} ({meta_by_id[gid]['color'].title()} vs {meta_by_id[gid]['opponent']})"
                     if gid in meta_by_id
@@ -313,7 +893,7 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
         game_moves=game_moves,
         selected_ply=st.session_state.get("interactive_selected_ply"),
         orientation_white=orient_white,
-        board_size=400,
+        board_size=420,
         default_to_critical=True,
         maia_available=bool(report.get("maia_available", False)),
         selected_player=report["player"],
@@ -324,11 +904,12 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
     col_board, col_moves = st.columns([1.08, 1.0], gap="large")
 
     with col_board:
-        if board_state["board_svg"]:
-            st.html(
-                f'<div style="display:flex;justify-content:center;margin-bottom:8px;">'
-                f'<div style="max-width:400px;width:100%;">{board_state["board_svg"]}</div></div>'
-            )
+        _render_board_image(
+            svg_markup=board_state.get("board_svg", ""),
+            data_uri=board_state.get("board_svg_data_uri", ""),
+            max_width=430,
+            alt_text=f"Board after {board_state['move_label']}",
+        )
 
         nav_prev, nav_lbl, nav_next = st.columns([1, 1.4, 1], vertical_alignment="center")
         with nav_prev:
@@ -342,7 +923,7 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
                 st.rerun()
         with nav_lbl:
             st.markdown(
-                f"<div style='text-align:center;font-weight:700;'>"
+                f"<div class='club-serif' style='text-align:center;font-weight:700;font-size:1.15rem;color:#f3e9d6;'>"
                 f"{escape(board_state['move_label'])}</div>",
                 unsafe_allow_html=True,
             )
@@ -356,34 +937,21 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
                 st.session_state["interactive_selected_ply"] = board_state["next_ply"]
                 st.rerun()
 
-        # Plain-English move note card directly below the board.
         st.html(
             f"""
-            <div style="
-                background:#f9fafb;
-                border:1px solid #e5e7eb;
-                border-left:4px solid #2563eb;
-                border-radius:8px;
-                padding:12px 14px;
-                margin-top:8px;
-                color:#1f2937;
-                font-size:0.93rem;
-                line-height:1.45;
-                font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-            ">
-              <strong>Move Note — {escape(board_state['move_label'])}:</strong>
+            <div class="club-card club-move-note">
+              <strong style="color:#e0c381;">Move Note &mdash; {escape(board_state['move_label'])}:</strong>
               {escape(board_state['move_note'])}
             </div>
             """
         )
 
     with col_moves:
-        # Quick-jump buttons for standout / critical moves.
         key_moves = [m for m in game_moves if m.get("is_top_move")]
         if not key_moves:
-            key_moves = [m for m in game_moves if m.get("is_sharp_critical")][:6]
+            key_moves = [m for m in game_moves if m.get("is_sharp_critical") or m.get("is_deep_think")][:6]
         if key_moves:
-            st.markdown("**Key Turning Points**")
+            st.markdown("**Key Moments**")
             k_cols = st.columns(min(3, len(key_moves)))
             for idx_k, km in enumerate(key_moves):
                 k_ply = int(km["ply"])
@@ -399,19 +967,21 @@ def _render_interactive_move_board(report: dict[str, Any]) -> None:
                         st.rerun()
 
         st.markdown("**All Moves (Click any move to inspect)**")
-        # Group plies into standard White / Black move-number pairs.
         move_pairs: dict[int, dict[str, dict[str, Any]]] = {}
         for mv in game_moves:
             m_no = int(mv["move_no"])
             slot = "w" if mv["is_white"] else "b"
             move_pairs.setdefault(m_no, {})[slot] = mv
 
-        with st.container(height=340):
+        with st.container(height=360):
             for m_no in sorted(move_pairs.keys()):
                 pair = move_pairs[m_no]
-                c_num, c_w, c_b = st.columns([0.5, 1.2, 1.2], vertical_alignment="center")
+                c_num, c_w, c_b = st.columns([0.48, 1.2, 1.2], vertical_alignment="center")
                 with c_num:
-                    st.markdown(f"<span style='color:#6b7280;font-weight:600;'>{m_no}.</span>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<span style='color:#9a8d76;font-weight:600;'>{m_no}.</span>",
+                        unsafe_allow_html=True,
+                    )
                 with c_w:
                     w_mv = pair.get("w")
                     if w_mv:
@@ -537,8 +1107,8 @@ def _render_benchmarks_tab(active_report: dict[str, Any] | None) -> None:
         single flat offset everywhere, `src/elo_mapping.py` uses a **piecewise, time-control-aware**
         curve (`bullet`, `blitz`, `rapid`, `classical`) whose offset narrows toward parity above
         2200 Elo. Every Chess.com lookup carries an explicit **Experimental / Out-of-Distribution**
-        badge, and games without `%eval` stay unmarked in **Experimental / Limited (Clock-Only)**
-        mode unless optional local Stockfish enrichment is enabled.
+        badge internally, and games without `%eval` stay unmarked in **Experimental / Limited (Clock-Only)**
+        mode while running descriptive positional Maia checks without fabricating evaluations.
 
         An optional hook (`fit_user_elo_mapping` and `fit_user_domain_calibrator`) lets advanced
         users supply their own paired ratings or verified labeled games with group-aware splits —
@@ -627,15 +1197,16 @@ def _render_benchmarks_tab(active_report: dict[str, Any] | None) -> None:
 
 
 def main() -> None:
+    _inject_club_theme()
+    bundle, maia_scorer, maia_status = load_runtime_resources()
+    _render_sidebar_scope_note(maia_status)
+
     st.title("♟️ Chess BOT Detector (v2.5)")
     st.caption(
         "Plain-English screening for engine-like vs. human play using clock habits, "
-        "rating-adjusted accuracy, and Maia human-move comparison."
+        "rating-adjusted accuracy, and Maia human-move insight."
     )
 
-    bundle, maia_scorer, maia_status = load_runtime_resources()
-
-    # Keep the latest raw PGN & source flags in session state so switching sides/moves is instant.
     st.session_state.setdefault("active_pgn", None)
     st.session_state.setdefault("active_target_user", None)
     st.session_state.setdefault("active_source_label", None)
@@ -649,7 +1220,6 @@ def main() -> None:
     tab_analyze, tab_how = st.tabs(["Analyze Player or PGN", "How It Works & Benchmarks"])
 
     with tab_analyze:
-        # One-click sample demo bar so visitors can try the app without any API call.
         st.markdown("**Try a built-in example (no account lookup needed):**")
         d_cols = st.columns(3)
         for col, (demo_key, demo) in zip(d_cols, SAMPLE_DEMOS.items()):
@@ -664,6 +1234,7 @@ def main() -> None:
                     st.session_state["active_max_games"] = 10
                     st.session_state["active_error"] = None
                     st.session_state["interactive_selected_ply"] = None
+                    st.session_state.pop("pending_board_jump", None)
 
         st.divider()
 
@@ -705,6 +1276,7 @@ def main() -> None:
                         st.session_state["active_stockfish_status"] = None
                         st.session_state["active_max_games"] = max_games_in
                         st.session_state["interactive_selected_ply"] = None
+                        st.session_state.pop("pending_board_jump", None)
                     except LichessAPIError as exc:
                         st.session_state["active_pgn"] = None
                         st.session_state["active_error"] = exc.user_message
@@ -738,13 +1310,9 @@ def main() -> None:
                 value=False,
                 key="cc_stockfish_checkbox",
                 help=(
-                    "Chess.com games usually include clock times without move-by-move computer analysis. "
-                    "Leave unchecked for a fast clock-only experimental screen."
+                    "Leave unchecked for a fast pacing + Maia human-move report. "
+                    "Check only if Stockfish is installed locally."
                 ),
-            )
-            st.caption(
-                "Experimental: this checker was trained on Lichess games, so Chess.com ratings "
-                "are converted to an estimated Lichess equivalent."
             )
 
             if run_chesscom:
@@ -769,6 +1337,7 @@ def main() -> None:
                         st.session_state["active_stockfish_status"] = sf_status
                         st.session_state["active_max_games"] = cc_max_games
                         st.session_state["interactive_selected_ply"] = None
+                        st.session_state.pop("pending_board_jump", None)
                     except ChessComAPIError as exc:
                         st.session_state["active_pgn"] = None
                         st.session_state["active_error"] = exc.user_message
@@ -797,12 +1366,10 @@ def main() -> None:
                 st.session_state["active_stockfish_status"] = None
                 st.session_state["active_max_games"] = 10
                 st.session_state["interactive_selected_ply"] = None
+                st.session_state.pop("pending_board_jump", None)
                 st.session_state["active_error"] = (
                     None if pgn_data.strip() else "Please upload a .pgn file or paste PGN text first."
                 )
-
-        if not maia_status.get("available", False):
-            st.info(maia_status["message"])
 
         if st.session_state["active_error"]:
             st.error(st.session_state["active_error"])
@@ -836,7 +1403,6 @@ def main() -> None:
                 if st.session_state.get("active_source_label"):
                     st.caption(st.session_state["active_source_label"])
 
-                # Let users switch between White/Black or players when analyzing a pasted PGN.
                 players = result["available_players"]
                 if len(players) > 1:
                     default_idx = (
@@ -862,15 +1428,28 @@ def main() -> None:
                             stockfish_status=st.session_state.get("active_stockfish_status"),
                         )
 
+                # Only surface genuine skipped-game warnings above the verdict card;
+                # routine missing-%eval context is handled cleanly by the sidebar note + 1-line bottom tip.
                 for w in result.get("warnings", []):
-                    st.warning(w)
+                    if "do not include computer move evaluations" not in w.lower():
+                        st.warning(w)
 
                 active_report = build_plain_english_report(result, bundle)
                 _render_verdict_card(active_report)
                 _render_signal_cards(active_report["signals"])
-                _render_per_game_timeline(active_report["per_game"])
+                _render_clock_deep_dive(active_report)
+                _render_positional_maia_highlights(active_report)
+                _render_per_game_snapshot(active_report)
                 _render_top_moves(active_report)
                 _render_interactive_move_board(active_report)
+
+                if active_report.get("is_limited_eval"):
+                    st.html(
+                        '<div class="club-tip-line">'
+                        "Tip: upload a PGN with computer evaluations (<code>%eval</code>) — or run optional "
+                        "local Stockfish — to unlock move-accuracy checks alongside these clock and Maia insights."
+                        "</div>"
+                    )
 
     with tab_how:
         _render_benchmarks_tab(active_report)
