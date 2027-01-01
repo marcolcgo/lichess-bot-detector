@@ -1,0 +1,535 @@
+"""Account-level Bayesian log-odds rollup, low-FPR multi-game evaluation, and
+pure-Python inline SVG plotting for v2.5 unseen-account screening.
+
+Statistical framing:
+- Given calibrated single-game probabilities ``p_1, ..., p_k`` for an unseen
+  account and the **training-split** class prior ``p_0``:
+      ell_i = logit(clip(p_i, eps, 1 - eps))
+      ell_0 = logit(clip(p_0, eps, 1 - eps))
+      L_acct = ell_0 + damping * sum(ell_i - ell_0)
+      P_acct = sigmoid(L_acct)
+- Notice why this obeys exact Bayesian odds accumulation:
+  * At ``k = 1`` with ``damping = 1.0``, ``P_acct == p_1`` (after clipping).
+  * Repeated games *above* the train prior reinforce BOT log-odds; repeated
+    games *below* the train prior reinforce human log-odds.
+  * ``damping`` in ``(0, 1]`` softens correlated-game overconfidence if desired.
+- Leakage rule: ``prior_prob`` comes strictly from ``train``; decision thresholds
+  are tuned strictly on ``val`` and applied frozen to unseen ``test`` accounts.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from html import escape
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score, f1_score, precision_score, recall_score
+
+from src.v2_robustness import compute_recall_at_max_fpr
+
+
+def _logit(p: np.ndarray | float, eps: float = 1e-4) -> np.ndarray:
+    pc = np.clip(np.asarray(p, dtype=float), eps, 1.0 - eps)
+    return np.log(pc / (1.0 - pc))
+
+
+def _sigmoid(x: np.ndarray | float) -> np.ndarray:
+    xa = np.clip(np.asarray(x, dtype=float), -30.0, 30.0)
+    return 1.0 / (1.0 + np.exp(-xa))
+
+
+def _mode_band(s: pd.Series) -> str:
+    modes = s.mode()
+    return str(modes.iloc[0]) if not modes.empty else "unknown"
+
+
+def aggregate_account_scores(
+    pg_scored_df: pd.DataFrame,
+    prior_prob: float,
+    score_col: str = "bot_score",
+    username_col: str = "player_username",
+    max_games: int | None = None,
+    eps: float = 1e-4,
+    damping: float = 1.0,
+    random_state: int | None = None,
+) -> pd.DataFrame:
+    """Combine calibrated single-game probabilities per username via log-odds rollup.
+
+    Returns one row per unique account with ``account_log_odds``, ``account_prob``,
+    game counts, mean/max single-game probabilities, true label (when available),
+    primary Elo band, and ``is_human_mimic_bot`` flag.
+    """
+    if username_col not in pg_scored_df.columns:
+        raise ValueError(f"Column {username_col!r} is required for account rollup.")
+    if score_col not in pg_scored_df.columns:
+        raise ValueError(f"Column {score_col!r} is required for account rollup.")
+    if not (0.0 < prior_prob < 1.0):
+        raise ValueError(f"prior_prob must lie in (0, 1); got {prior_prob}.")
+
+    work = pg_scored_df.copy()
+    if "game_id" in work.columns:
+        work = work.sort_values(["game_id"] + (["color"] if "color" in work.columns else []))
+
+    rng = np.random.default_rng(random_state) if random_state is not None else None
+    ell_0 = float(_logit(prior_prob, eps=eps))
+
+    rows: list[dict[str, Any]] = []
+    for user, grp in work.groupby(username_col, sort=False):
+        n_avail = len(grp)
+        if max_games is not None and n_avail > max_games:
+            if rng is not None:
+                pick = rng.choice(n_avail, size=max_games, replace=False)
+                sub = grp.iloc[pick]
+            else:
+                sub = grp.iloc[:max_games]
+        else:
+            sub = grp
+
+        probs = sub[score_col].to_numpy(dtype=float)
+        valid_probs = probs[np.isfinite(probs)]
+        if len(valid_probs) == 0:
+            continue
+
+        ells = _logit(valid_probs, eps=eps)
+        acct_log_odds = float(ell_0 + damping * np.sum(ells - ell_0))
+        acct_prob = float(_sigmoid(acct_log_odds))
+
+        row: dict[str, Any] = {
+            username_col: user,
+            "n_games_available": int(n_avail),
+            "n_games_used": int(len(valid_probs)),
+            "account_log_odds": acct_log_odds,
+            "mean_log_odds": float(np.mean(ells)),
+            "account_prob": acct_prob,
+            "mean_game_prob": float(np.mean(valid_probs)),
+            "max_game_prob": float(np.max(valid_probs)),
+        }
+        if "is_bot" in sub.columns:
+            row["true_is_bot"] = int(sub["is_bot"].max())
+        elif "true_is_bot" in sub.columns:
+            row["true_is_bot"] = int(sub["true_is_bot"].max())
+        if "elo_band" in sub.columns:
+            row["primary_elo_band"] = _mode_band(sub["elo_band"])
+        elif "primary_elo_band" in sub.columns:
+            row["primary_elo_band"] = _mode_band(sub["primary_elo_band"])
+        if "is_human_mimic_bot" in sub.columns:
+            row["is_human_mimic_bot"] = bool(
+                sub["is_human_mimic_bot"].fillna(False).astype(bool).max()
+                and row.get("true_is_bot", 0) == 1
+            )
+        else:
+            row["is_human_mimic_bot"] = False
+
+        rows.append(row)
+
+    out = pd.DataFrame(rows)
+    if out.empty:
+        return out
+    return out.sort_values(["account_prob", "n_games_used"], ascending=[False, False]).reset_index(drop=True)
+
+
+def tune_rollup_threshold_at_2500_fpr(
+    val_acct_df: pd.DataFrame,
+    target_fpr: float = 0.01,
+    score_col: str = "account_prob",
+    target_col: str = "true_is_bot",
+    band_col: str = "primary_elo_band",
+) -> tuple[float, float, float]:
+    """Tune account threshold strictly on ``val`` targeting <= ``target_fpr`` on 2500+ humans.
+
+    Returns ``(threshold, achieved_val_2500_fpr, achieved_val_recall)``.
+    Falls back to overall human FPR only if validation has zero 2500+ human accounts.
+    """
+    y_all = val_acct_df[target_col].to_numpy(dtype=int)
+    s_all = val_acct_df[score_col].to_numpy(dtype=float)
+
+    mask_25 = (val_acct_df[band_col].astype(str) == "2500+").to_numpy()
+    hum_25_mask = mask_25 & (y_all == 0)
+    if hum_25_mask.sum() == 0:
+        hum_ref_mask = y_all == 0
+    else:
+        hum_ref_mask = hum_25_mask
+
+    n_hum_ref = int(hum_ref_mask.sum())
+    n_pos = int((y_all == 1).sum())
+    if n_hum_ref == 0 or n_pos == 0:
+        return 1.0, 0.0, 0.0
+
+    # Unique candidate cutoffs drawn strictly from validation scores (plus slight upper bound).
+    max_fp = int(np.floor(target_fpr * n_hum_ref))
+    hum_scores_desc = np.sort(s_all[hum_ref_mask])[::-1]
+    if max_fp == 0:
+        thr = float(hum_scores_desc[0] + 1e-12)
+    elif max_fp >= n_hum_ref:
+        thr = float(np.min(s_all))
+    else:
+        # Strict cutoff just above the (max_fp + 1)-th highest 2500+ human score.
+        thr = float(hum_scores_desc[max_fp] + 1e-12)
+
+    val_fpr = float((s_all[hum_ref_mask] >= thr).mean())
+    val_rec = float((s_all[y_all == 1] >= thr).mean())
+    return thr, val_fpr, val_rec
+
+
+def _filter_mimic_bots(df: pd.DataFrame, exclude_mimic_bots: bool) -> pd.DataFrame:
+    if not exclude_mimic_bots or "is_human_mimic_bot" not in df.columns:
+        return df
+    return df[~df["is_human_mimic_bot"].fillna(False).astype(bool)].reset_index(drop=True)
+
+
+def evaluate_observed_rollup_across_n(
+    val_scored_df: pd.DataFrame,
+    test_scored_df: pd.DataFrame,
+    prior_prob: float,
+    n_values: Sequence[int] = (1, 3, 5, 10),
+    target_2500_fpr: float = 0.01,
+    model_label: str = "model",
+    score_col: str = "bot_score",
+    exclude_mimic_bots: bool = False,
+    damping: float = 1.0,
+) -> pd.DataFrame:
+    """Evaluate natural observed unseen accounts (each capped at <= N real games).
+
+    Threshold is tuned strictly on ``val`` unseen accounts and applied frozen to
+    ``test`` unseen accounts. Zero synthetic pooling is performed here.
+    """
+    val_sub = _filter_mimic_bots(val_scored_df, exclude_mimic_bots)
+    test_sub = _filter_mimic_bots(test_scored_df, exclude_mimic_bots)
+
+    rows: list[dict[str, Any]] = []
+    for n in n_values:
+        va_acct = aggregate_account_scores(
+            val_sub, prior_prob=prior_prob, score_col=score_col, max_games=n, damping=damping
+        )
+        te_acct = aggregate_account_scores(
+            test_sub, prior_prob=prior_prob, score_col=score_col, max_games=n, damping=damping
+        )
+        thr, val_25_fpr, val_rec = tune_rollup_threshold_at_2500_fpr(
+            va_acct, target_fpr=target_2500_fpr
+        )
+
+        yt = te_acct["true_is_bot"].to_numpy(dtype=int)
+        sp = te_acct["account_prob"].to_numpy(dtype=float)
+        yp = (sp >= thr).astype(int)
+
+        hum_25 = (te_acct["primary_elo_band"].astype(str) == "2500+") & (te_acct["true_is_bot"] == 0)
+        hum_all = te_acct["true_is_bot"] == 0
+        test_25_fpr = float(yp[hum_25.to_numpy()].mean()) if hum_25.any() else float("nan")
+        test_all_fpr = float(yp[hum_all.to_numpy()].mean()) if hum_all.any() else float("nan")
+        test_pr_auc = float(average_precision_score(yt, sp)) if len(np.unique(yt)) == 2 else float("nan")
+        base_rate = float(yt.mean())
+
+        rows.append(
+            {
+                "model": model_label,
+                "cohort": "excl_mimic" if exclude_mimic_bots else "all_bots",
+                "N": int(n),
+                "n_bot_users": int((yt == 1).sum()),
+                "n_human_users": int((yt == 0).sum()),
+                "n_2500_human": int(hum_25.sum()),
+                "dummy_pr_auc": round(base_rate, 4),
+                "test_pr_auc": round(test_pr_auc, 4),
+                "test_rec@1%_2500_fpr": round(float(recall_score(yt, yp, zero_division=0)), 4),
+                "test_2500_fpr": round(test_25_fpr, 4) if np.isfinite(test_25_fpr) else float("nan"),
+                "test_all_fpr": round(test_all_fpr, 4),
+                "test_precision": round(float(precision_score(yt, yp, zero_division=0)), 4),
+                "test_f1": round(float(f1_score(yt, yp, zero_division=0)), 4),
+                "val_threshold": round(thr, 4),
+                "val_2500_fpr": round(val_25_fpr, 4),
+                "val_recall": round(val_rec, 4),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _sample_fixed_n_panel_probs(
+    scored_df: pd.DataFrame,
+    n_games: int,
+    prior_prob: float,
+    score_col: str,
+    damping: float,
+    eps: float,
+    rng: np.random.Generator,
+    human_panels_per_band: dict[str, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate one fixed-``N`` panel draw strictly within a single split.
+
+    - For each unseen BOT account: sample ``N`` games from *that same BOT*
+      (without replacement if it has >= N games, else bootstrap with replacement).
+    - For human accounts in each Elo band (including ``2500+``): draw ``N``-game
+      human panels from that split's same Elo band so ``N = 10`` remains well-powered
+      even when individual human accounts have < 10 games in the raw sample.
+    """
+    ell_0 = float(_logit(prior_prob, eps=eps))
+    probs_out: list[float] = []
+    y_out: list[int] = []
+    band_out: list[str] = []
+
+    bot_df = scored_df[scored_df["is_bot"] == 1]
+    for _, grp in bot_df.groupby("player_username", sort=False):
+        p_vals = grp[score_col].to_numpy(dtype=float)
+        p_vals = p_vals[np.isfinite(p_vals)]
+        if len(p_vals) == 0:
+            continue
+        replace = len(p_vals) < n_games
+        draw = rng.choice(p_vals, size=n_games, replace=replace)
+        ells = _logit(draw, eps=eps)
+        acct_p = float(_sigmoid(ell_0 + damping * np.sum(ells - ell_0)))
+        probs_out.append(acct_p)
+        y_out.append(1)
+        band_out.append(_mode_band(grp["elo_band"]) if "elo_band" in grp.columns else "unknown")
+
+    hum_df = scored_df[scored_df["is_bot"] == 0]
+    for band, n_panels in human_panels_per_band.items():
+        b_vals = hum_df.loc[hum_df["elo_band"].astype(str) == band, score_col].to_numpy(dtype=float)
+        b_vals = b_vals[np.isfinite(b_vals)]
+        if len(b_vals) == 0 or n_panels <= 0:
+            continue
+        # Sample (n_panels, n_games) matrix from this split's same-band human pool.
+        draws = rng.choice(b_vals, size=(n_panels, n_games), replace=True)
+        ells = _logit(draws, eps=eps)
+        acct_p = _sigmoid(ell_0 + damping * np.sum(ells - ell_0, axis=1))
+        probs_out.extend(acct_p.tolist())
+        y_out.extend([0] * n_panels)
+        band_out.extend([band] * n_panels)
+
+    return np.asarray(probs_out, dtype=float), np.asarray(y_out, dtype=int), np.asarray(band_out, dtype=object)
+
+
+def evaluate_fixed_n_panel_rollup(
+    val_scored_df: pd.DataFrame,
+    test_scored_df: pd.DataFrame,
+    prior_prob: float,
+    n_values: Sequence[int] = (1, 3, 5, 10),
+    n_repeats: int = 200,
+    target_2500_fpr: float = 0.01,
+    model_label: str = "model",
+    score_col: str = "bot_score",
+    exclude_mimic_bots: bool = False,
+    damping: float = 1.0,
+    eps: float = 1e-4,
+    random_state: int = 42,
+) -> pd.DataFrame:
+    """Monte-Carlo fixed-``N`` panel rollup strictly within unseen ``val`` and ``test``.
+
+    Reports mean & SD of **Recall @ <= 1% 2500+ Human FPR** and **PR-AUC** across
+    ``N = 1, 3, 5, 10``. Explicitly complements ``evaluate_observed_rollup_across_n``
+    when the raw dataset lacks many 10-game human accounts in ``val``/``test``.
+    """
+    val_sub = _filter_mimic_bots(val_scored_df, exclude_mimic_bots)
+    test_sub = _filter_mimic_bots(test_scored_df, exclude_mimic_bots)
+
+    # Panel counts match each split's real Elo-band human proportions (min 200 in 2500+ for 1% FPR resolution).
+    def _band_panel_targets(df: pd.DataFrame) -> dict[str, int]:
+        h_counts = df[df["is_bot"] == 0].groupby("elo_band").size().to_dict()
+        targets = {str(b): max(100, int(c)) for b, c in h_counts.items()}
+        if "2500+" in targets:
+            targets["2500+"] = max(300, targets["2500+"])
+        return targets
+
+    val_targets = _band_panel_targets(val_sub)
+    test_targets = _band_panel_targets(test_sub)
+
+    rng = np.random.default_rng(random_state)
+    rows: list[dict[str, Any]] = []
+
+    for n in n_values:
+        pr_aucs: list[float] = []
+        rec_at_1: list[float] = []
+        fpr_25_list: list[float] = []
+        base_rates: list[float] = []
+        rec_oracle_1: list[float] = []
+
+        for _ in range(n_repeats):
+            vp, vy, vb = _sample_fixed_n_panel_probs(
+                val_sub, n, prior_prob, score_col, damping, eps, rng, val_targets
+            )
+            tp, ty, tb = _sample_fixed_n_panel_probs(
+                test_sub, n, prior_prob, score_col, damping, eps, rng, test_targets
+            )
+            if len(np.unique(ty)) < 2:
+                continue
+
+            # Tune cutoff strictly on val 2500+ human panels (<= 1% FPR).
+            v_hum25 = (vb == "2500+") & (vy == 0)
+            v_scores = vp[v_hum25] if v_hum25.any() else vp[vy == 0]
+            max_fp = int(np.floor(target_2500_fpr * len(v_scores)))
+            desc = np.sort(v_scores)[::-1]
+            thr = float(desc[0] + 1e-12) if max_fp == 0 else float(desc[min(max_fp, len(desc) - 1)] + 1e-12)
+
+            # Evaluate frozen threshold on unseen test panels.
+            t_hum25 = (tb == "2500+") & (ty == 0)
+            t_pred = (tp >= thr).astype(int)
+            pr_aucs.append(float(average_precision_score(ty, tp)))
+            base_rates.append(float(ty.mean()))
+            rec_at_1.append(float(t_pred[ty == 1].mean()))
+            if t_hum25.any():
+                fpr_25_list.append(float(t_pred[t_hum25].mean()))
+
+            # Also track oracle test-curve recall @ <= 1% 2500+ FPR for threshold-shift diagnostic.
+            t_sub_mask = t_hum25 | (ty == 1)
+            r_or, _ = compute_recall_at_max_fpr(ty[t_sub_mask], tp[t_sub_mask], max_fpr=target_2500_fpr)
+            rec_oracle_1.append(r_or)
+
+        rows.append(
+            {
+                "model": model_label,
+                "cohort": "excl_mimic" if exclude_mimic_bots else "all_bots",
+                "N": int(n),
+                "dummy_pr_auc": round(float(np.mean(base_rates)), 4),
+                "pr_auc_mean": round(float(np.mean(pr_aucs)), 4),
+                "pr_auc_std": round(float(np.std(pr_aucs)), 4),
+                "rec@1%_2500_fpr_mean": round(float(np.mean(rec_at_1)), 4),
+                "rec@1%_2500_fpr_std": round(float(np.std(rec_at_1)), 4),
+                "test_2500_fpr_mean": round(float(np.mean(fpr_25_list)), 4) if fpr_25_list else float("nan"),
+                "curve_rec@1%_2500_fpr": round(float(np.mean(rec_oracle_1)), 4),
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def render_rollup_svg_charts(
+    fixed_n_df: pd.DataFrame,
+    title_suffix: str = "(Fixed-N Unseen-Account Panels, R=200)",
+) -> str:
+    """Render two crisp side-by-side inline SVG charts (no matplotlib dependency).
+
+    Left panel : Recall @ <= 1% 2500+ Human FPR across N = 1, 3, 5, 10
+    Right panel: PR-AUC across N = 1, 3, 5, 10 (with Dummy base-rate dashed line)
+    """
+    palette = [
+        ("#1d4ed8", "solid"),   # blue
+        ("#059669", "solid"),   # emerald
+        ("#d97706", "6,4"),     # amber dashed
+        ("#7c3aed", "6,4"),     # purple dashed
+        ("#dc2626", "2,3"),     # red dotted
+    ]
+
+    series_keys: list[tuple[str, str]] = list(
+        fixed_n_df[["model", "cohort"]].drop_duplicates().itertuples(index=False, name=None)
+    )
+    n_vals = sorted(fixed_n_df["N"].unique().tolist())
+
+    W, H = 980, 390
+    panel_w, panel_h = 410, 240
+    top_y = 66
+    left_xs = [65, 540]
+
+    def _x_pos(n: int, x0: int) -> float:
+        idx = n_vals.index(n)
+        span = max(1, len(n_vals) - 1)
+        return x0 + (idx / span) * (panel_w - 40) + 20
+
+    def _y_pos(val: float, y_min: float, y_max: float) -> float:
+        frac = (val - y_min) / max(1e-9, y_max - y_min)
+        frac = max(0.0, min(1.0, frac))
+        return top_y + panel_h - frac * panel_h
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" '
+        f'style="width:100%;max-width:{W}px;height:auto;background:#ffffff;'
+        f'border:1px solid #e5e7eb;border-radius:8px;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;">',
+        f'<text x="{W/2:.0f}" y="26" text-anchor="middle" font-size="14" font-weight="700" fill="#111827">'
+        f'Multi-Game Unseen-Account Rollup {escape(title_suffix)}</text>',
+    ]
+
+    panels = [
+        (left_xs[0], "Recall @ ≤1% 2500+ Human FPR", "rec@1%_2500_fpr_mean", "rec@1%_2500_fpr_std", 0.0, 1.0, False),
+        (left_xs[1], "PR-AUC (vs. Dummy Base Rate)", "pr_auc_mean", "pr_auc_std", 0.0, 1.0, True),
+    ]
+
+    for x0, p_title, y_col, sd_col, y_min, y_max, show_dummy in panels:
+        svg.append(
+            f'<text x="{x0 + panel_w/2:.0f}" y="{top_y - 12}" text-anchor="middle" '
+            f'font-size="12" font-weight="600" fill="#1f2937">{escape(p_title)}</text>'
+        )
+        # Background gridlines & y-axis labels.
+        for tick in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
+            yy = _y_pos(tick, y_min, y_max)
+            svg.append(f'<line x1="{x0}" y1="{yy:.1f}" x2="{x0+panel_w}" y2="{yy:.1f}" stroke="#e5e7eb" stroke-width="1"/>')
+            svg.append(
+                f'<text x="{x0-8}" y="{yy+4:.1f}" text-anchor="end" font-size="10" fill="#6b7280">{tick:.1f}</text>'
+            )
+        # Axes.
+        svg.append(f'<line x1="{x0}" y1="{top_y}" x2="{x0}" y2="{top_y+panel_h}" stroke="#374151" stroke-width="1.2"/>')
+        svg.append(f'<line x1="{x0}" y1="{top_y+panel_h}" x2="{x0+panel_w}" y2="{top_y+panel_h}" stroke="#374151" stroke-width="1.2"/>')
+
+        # X-axis ticks.
+        for n in n_vals:
+            xx = _x_pos(n, x0)
+            svg.append(f'<line x1="{xx:.1f}" y1="{top_y+panel_h}" x2="{xx:.1f}" y2="{top_y+panel_h+5}" stroke="#374151" stroke-width="1"/>')
+            svg.append(
+                f'<text x="{xx:.1f}" y="{top_y+panel_h+19}" text-anchor="middle" font-size="11" fill="#374151">N={n}</text>'
+            )
+        svg.append(
+            f'<text x="{x0 + panel_w/2:.0f}" y="{top_y+panel_h+37}" text-anchor="middle" font-size="11" fill="#4b5563">Games per unseen account (N)</text>'
+        )
+
+        # Dummy baseline dashed line on PR-AUC panel.
+        if show_dummy and "dummy_pr_auc" in fixed_n_df.columns:
+            dummy_val = float(fixed_n_df["dummy_pr_auc"].mean())
+            dy = _y_pos(dummy_val, y_min, y_max)
+            svg.append(
+                f'<line x1="{x0}" y1="{dy:.1f}" x2="{x0+panel_w}" y2="{dy:.1f}" '
+                f'stroke="#9ca3af" stroke-width="1.4" stroke-dasharray="4,4"/>'
+            )
+            svg.append(
+                f'<text x="{x0+panel_w-4}" y="{dy-5:.1f}" text-anchor="end" font-size="9.5" fill="#6b7280">'
+                f'Dummy ({dummy_val:.3f})</text>'
+            )
+
+        # Plot each model x cohort line with subtle SD error bars.
+        for s_idx, (m_name, cohort) in enumerate(series_keys):
+            color, dash = palette[s_idx % len(palette)]
+            sub = fixed_n_df[(fixed_n_df["model"] == m_name) & (fixed_n_df["cohort"] == cohort)].sort_values("N")
+            if sub.empty:
+                continue
+            pts = []
+            # Use dict records instead of itertuples because column names contain '@' and '%'.
+            for row in sub.to_dict("records"):
+                xx = _x_pos(int(row["N"]), x0)
+                val = float(row[y_col])
+                sd = float(row[sd_col]) if sd_col in row else 0.0
+                yy = _y_pos(val, y_min, y_max)
+                pts.append(f"{xx:.1f},{yy:.1f}")
+                if sd > 0:
+                    y_hi = _y_pos(min(y_max, val + sd), y_min, y_max)
+                    y_lo = _y_pos(max(y_min, val - sd), y_min, y_max)
+                    svg.append(
+                        f'<line x1="{xx:.1f}" y1="{y_hi:.1f}" x2="{xx:.1f}" y2="{y_lo:.1f}" '
+                        f'stroke="{color}" stroke-opacity="0.35" stroke-width="1.5"/>'
+                    )
+                svg.append(f'<circle cx="{xx:.1f}" cy="{yy:.1f}" r="3.6" fill="{color}"/>')
+                # Label first and last N directly to reduce clutter.
+                if int(row["N"]) in (n_vals[0], n_vals[-1]):
+                    y_lbl = yy - 8 if s_idx % 2 == 0 else yy + 14
+                    y_lbl = max(top_y + 10, min(top_y + panel_h - 4, y_lbl))
+                    svg.append(
+                        f'<text x="{xx:.1f}" y="{y_lbl:.1f}" text-anchor="middle" font-size="9.5" '
+                        f'font-weight="600" fill="{color}">{val:.2f}</text>'
+                    )
+
+            dash_attr = "" if dash == "solid" else f' stroke-dasharray="{dash}"'
+            svg.append(
+                f'<polyline fill="none" stroke="{color}" stroke-width="2.2"{dash_attr} points="{" ".join(pts)}"/>'
+            )
+
+    # Bottom legend.
+    leg_y = H - 22
+    leg_step = (W - 80) / max(1, len(series_keys))
+    for s_idx, (m_name, cohort) in enumerate(series_keys):
+        color, dash = palette[s_idx % len(palette)]
+        lx = 45 + s_idx * leg_step
+        dash_attr = "" if dash == "solid" else f' stroke-dasharray="{dash}"'
+        cohort_lbl = "excl. mimic BOTs" if cohort == "excl_mimic" else "all BOTs"
+        svg.append(f'<line x1="{lx:.1f}" y1="{leg_y-4}" x2="{lx+24:.1f}" y2="{leg_y-4}" stroke="{color}" stroke-width="2.4"{dash_attr}/>')
+        svg.append(f'<circle cx="{lx+12:.1f}" cy="{leg_y-4}" r="3" fill="{color}"/>')
+        svg.append(
+            f'<text x="{lx+30:.1f}" y="{leg_y}" font-size="10.5" fill="#1f2937">{escape(m_name)} ({escape(cohort_lbl)})</text>'
+        )
+
+    svg.append("</svg>")
+    return "\n".join(svg)

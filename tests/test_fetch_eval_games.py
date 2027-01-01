@@ -14,8 +14,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.fetch_eval_games import (  # noqa: E402
     build_bias_audit_report,
+    is_human_mimic_bot_username,
+    parse_args,
     split_and_match_eval_dataset,
     stream_local_eval_games,
+    tag_human_mimic_bots,
 )
 
 
@@ -176,4 +179,49 @@ def test_split_and_match_prevents_game_id_leakage_and_rejects_no_eval(tmp_path):
     assert "(b) Elo-Band Balance" in report
     assert "(b) Time-Control Balance" in report
     assert "(c) Unique Username Counts" in report
+    assert "(d) Source Balance & Human-Mimicry BOT Audit" in report
     assert "BELOW TARGET" in report
+
+
+def test_human_mimic_bot_tagging_and_uci_and_balance_v25_args(tmp_path):
+    # Username pattern checks: maia* and humanized leela match; classical-leela does not.
+    assert is_human_mimic_bot_username("maia1") is True
+    assert is_human_mimic_bot_username("maia5") is True
+    assert is_human_mimic_bot_username("LevyMaia") is True
+    assert is_human_mimic_bot_username("leela-humanized") is True
+    assert is_human_mimic_bot_username("classical-leela") is False
+    assert is_human_mimic_bot_username("Stockfish") is False
+
+    # Human usernames containing "maia" must NEVER be tagged as mimic BOTs.
+    df = pd.DataFrame(
+        [
+            {"player_username": "maia1", "is_bot": 1},
+            {"player_username": "maia_human_fan", "is_bot": 0},
+            {"player_username": "leela-humanized", "is_bot": 1},
+            {"player_username": "classical-leela", "is_bot": 1},
+        ]
+    )
+    tags = tag_human_mimic_bots(df)
+    assert tags.tolist() == [True, False, True, False]
+
+    # Symmetric UCI capture when include_move_uci=True.
+    sample_path = tmp_path / "uci.pgn.zst"
+    _write_zst(
+        sample_path,
+        _make_pgn_game(
+            "UCI_BOT_1", "maia1", "hum_x", 1550, 1560,
+            white_title="BOT", with_eval=True, with_clk=True,
+        ),
+    )
+    eval_df, audit_df, _ = stream_local_eval_games(sample_path, include_move_uci=True)
+    assert "move_uci" in eval_df.columns
+    assert eval_df.sort_values("ply")["move_uci"].tolist()[:2] == ["e2e4", "e7e5"]
+    assert bool(eval_df.loc[eval_df["is_white"] == 1, "is_human_mimic_bot"].all())
+    assert bool((~eval_df.loc[eval_df["is_white"] == 0, "is_human_mimic_bot"]).all())
+    assert bool(audit_df["white_is_mimic_bot"].iloc[0]) is True
+
+    # --balance-v25 CLI flags parse cleanly.
+    args = parse_args(["--balance-v25", "--v25-low-elo-bot-users", "30", "--v25-api-human-users", "60"])
+    assert args.balance_v25 is True
+    assert args.v25_low_elo_bot_users == 30
+    assert args.v25_api_human_users == 60

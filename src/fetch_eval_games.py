@@ -24,9 +24,11 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import io
+import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import time
 from typing import Iterable
@@ -61,7 +63,35 @@ AUDIT_ONLY_COLUMNS = (
     "is_matched",
     "has_eval",
     "has_clk",
+    "is_human_mimic_bot",
 )
+
+# Regex matching known human-mimicry BOT accounts (maia*, leela*-humanized).
+# Always applied strictly when is_bot == 1 so human usernames containing "maia" are never tagged.
+HUMAN_MIMIC_BOT_PATTERN = re.compile(
+    r"(?:^maia|maia\d|maia[_-]|levymaia|leela.*human|human.*leela|humanized)",
+    re.IGNORECASE,
+)
+
+
+def is_human_mimic_bot_username(username: str | None) -> bool:
+    """Return True if a BOT username matches known human-mimicry families."""
+    if not username:
+        return False
+    return bool(HUMAN_MIMIC_BOT_PATTERN.search(str(username).strip()))
+
+
+def tag_human_mimic_bots(
+    df: pd.DataFrame,
+    username_col: str = "player_username",
+    is_bot_col: str = "is_bot",
+) -> pd.Series:
+    """Return a boolean Series marking human-mimicry BOT rows (strictly False for humans)."""
+    if username_col not in df.columns or is_bot_col not in df.columns:
+        return pd.Series(False, index=df.index, dtype=bool)
+    is_bot_mask = df[is_bot_col].fillna(0).astype(int) == 1
+    mimic_name_mask = df[username_col].fillna("").astype(str).map(is_human_mimic_bot_username)
+    return (is_bot_mask & mimic_name_mask).astype(bool)
 
 
 def assign_elo_band(elo: float | int | None) -> str:
@@ -112,6 +142,7 @@ def extract_game_audit_and_moves(
     idx: int,
     source: str,
     min_moves: int = 6,
+    include_move_uci: bool = False,
 ) -> tuple[dict | None, list[dict] | None]:
     """Return ``(game_audit_row, eval_move_rows)`` for one complete PGN game.
 
@@ -132,6 +163,8 @@ def extract_game_audit_and_moves(
     black_user = headers.get("Black", "") or ""
     white_is_bot = int(headers.get("WhiteTitle") == "BOT")
     black_is_bot = int(headers.get("BlackTitle") == "BOT")
+    white_is_mimic_bot = bool(white_is_bot == 1 and is_human_mimic_bot_username(white_user))
+    black_is_mimic_bot = bool(black_is_bot == 1 and is_human_mimic_bot_username(black_user))
     has_bot = int(white_is_bot or black_is_bot)
 
     white_elo = pd.to_numeric(headers.get("WhiteElo"), errors="coerce")
@@ -156,6 +189,8 @@ def extract_game_audit_and_moves(
         "has_bot": has_bot,
         "white_is_bot": white_is_bot,
         "black_is_bot": black_is_bot,
+        "white_is_mimic_bot": white_is_mimic_bot,
+        "black_is_mimic_bot": black_is_mimic_bot,
         "white_user": white_user,
         "black_user": black_user,
         "white_elo": float(white_elo) if np.isfinite(white_elo) else np.nan,
@@ -176,14 +211,23 @@ def extract_game_audit_and_moves(
         return audit_row, None
 
     # Reuse the project's canonical move-level extractor so timing math stays identical.
-    move_rows = expand_game_to_moves(game, idx=idx, min_moves=min_moves, include_eval=True)
+    move_rows = expand_game_to_moves(
+        game,
+        idx=idx,
+        min_moves=min_moves,
+        include_eval=True,
+        include_move_uci=include_move_uci,
+    )
     if not move_rows:
         return audit_row, None
 
     audit_row["kept_in_eval_subset"] = True
     for row in move_rows:
-        # Store username strictly for bias auditing (never as a modeling feature).
+        # Store username and mimicry tag strictly for auditing/slicing (never model features).
         row["player_username"] = white_user if row["is_white"] == 1 else black_user
+        row["is_human_mimic_bot"] = bool(
+            row["is_bot"] == 1 and is_human_mimic_bot_username(row["player_username"])
+        )
         row["elo_band"] = assign_elo_band(row["player_elo"])
         row["source"] = source
         row["has_eval"] = True
@@ -221,6 +265,7 @@ def stream_local_eval_games(
     pgn_path: Path,
     max_games: int | None = None,
     min_moves: int = 6,
+    include_move_uci: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stage 1: stream a local ``.pgn.zst`` file with no disk decompression."""
     stream_state: dict[str, str | None] = {"error": None}
@@ -234,7 +279,11 @@ def stream_local_eval_games(
     for idx, game in enumerate(stream_pgn_games(pgn_path, state=stream_state, max_games=max_games)):
         games_seen += 1
         audit_row, move_rows = extract_game_audit_and_moves(
-            game, idx=idx, source="local_pgn_zst", min_moves=min_moves
+            game,
+            idx=idx,
+            source="local_pgn_zst",
+            min_moves=min_moves,
+            include_move_uci=include_move_uci,
         )
         if audit_row is None:
             continue
@@ -302,14 +351,14 @@ def _request_with_backoff(
     return None
 
 
-def fetch_online_bot_usernames(
-    limit: int = 40,
+def fetch_online_bots_with_ratings(
+    limit: int = 120,
     timeout_sec: float = 15.0,
     session: requests.Session | None = None,
-) -> list[str]:
-    """Discover additional online BOT accounts via Lichess public endpoint."""
+) -> list[dict]:
+    """Discover online BOT accounts with representative Elo, band, and mimicry flag."""
     sess = session or requests.Session()
-    headers = {"Accept": "application/x-ndjson", "User-Agent": "chess-ml-v2-eval-fetcher"}
+    headers = {"Accept": "application/x-ndjson", "User-Agent": "chess-ml-v25-eval-fetcher"}
     resp = _request_with_backoff(
         sess,
         "https://lichess.org/api/bot/online",
@@ -321,20 +370,45 @@ def fetch_online_bot_usernames(
     if resp is None:
         return []
 
-    import json
-
-    users: list[str] = []
+    bots: list[dict] = []
     for line in resp.text.splitlines():
         line = line.strip()
         if not line:
             continue
         try:
             obj = json.loads(line)
-            if "username" in obj:
-                users.append(obj["username"])
         except json.JSONDecodeError:
             continue
-    return users
+        username = obj.get("username")
+        if not username:
+            continue
+        perfs = obj.get("perfs") or {}
+        # Prefer blitz/rapid ratings (most common in eval_subset), then bullet/classical.
+        rep_elo = np.nan
+        for tc_key in ("blitz", "rapid", "bullet", "classical"):
+            rating = (perfs.get(tc_key) or {}).get("rating")
+            if rating is not None and np.isfinite(float(rating)):
+                rep_elo = float(rating)
+                break
+        bots.append(
+            {
+                "username": username,
+                "rep_elo": rep_elo,
+                "elo_band": assign_elo_band(rep_elo),
+                "is_human_mimic_bot": is_human_mimic_bot_username(username),
+            }
+        )
+    return bots
+
+
+def fetch_online_bot_usernames(
+    limit: int = 40,
+    timeout_sec: float = 15.0,
+    session: requests.Session | None = None,
+) -> list[str]:
+    """Discover additional online BOT accounts via Lichess public endpoint."""
+    bots = fetch_online_bots_with_ratings(limit=limit, timeout_sec=timeout_sec, session=session)
+    return [b["username"] for b in bots]
 
 
 def fetch_lichess_user_games(
@@ -428,6 +502,7 @@ def fetch_api_backfill(
     random_state: int = 42,
     token: str | None = None,
     discover_online_bots: bool = True,
+    include_move_uci: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stage 2: fetch diverse, rate-limit-safe analyzed BOT and human games."""
     rng = random.Random(random_state)
@@ -487,7 +562,11 @@ def fetch_api_backfill(
             for game in games:
                 api_idx += 1
                 audit_row, move_rows = extract_game_audit_and_moves(
-                    game, idx=10_000_000 + api_idx, source="lichess_api", min_moves=min_moves
+                    game,
+                    idx=10_000_000 + api_idx,
+                    source="lichess_api",
+                    min_moves=min_moves,
+                    include_move_uci=include_move_uci,
                 )
                 if audit_row is None:
                     continue
@@ -500,6 +579,172 @@ def fetch_api_backfill(
                     move_rows_all.extend(move_rows)
 
     api_stats = {
+        "bot_users_targeted": len(selected_bots),
+        "bot_users_fetched": fetched_bot_users,
+        "human_users_targeted": len(selected_humans),
+        "human_users_fetched": fetched_human_users,
+        "complete_games": len(audit_rows),
+        "eval_clk_games": len({r["game_id"] for r in move_rows_all}),
+    }
+    return pd.DataFrame(move_rows_all), pd.DataFrame(audit_rows), api_stats
+
+
+def fetch_api_backfill_v25(
+    existing_game_ids: set[str],
+    local_audit_df: pd.DataFrame,
+    human_candidates_by_band: dict[str, set[str]],
+    n_low_elo_bot_users: int = 40,
+    n_human_users: int = 80,
+    max_games_per_bot: int = 15,
+    max_games_per_human: int = 10,
+    max_mimic_bots: int = 4,
+    delay_sec: float = 1.5,
+    min_moves: int = 6,
+    random_state: int = 42,
+    token: str | None = None,
+    discover_online_bots: bool = True,
+    include_move_uci: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """v2.5 balanced Stage 2 backfill targeting source-confound cleanup.
+
+    1. Prioritizes diverse <2000 BOT accounts (`<1500` and `1500-2000`) while capping
+       human-mimicry bots (maia*, leela*-humanized) at ``max_mimic_bots``.
+    2. Samples Elo-matched ``lichess_api`` humans strictly proportional to the
+       ``local_pgn_zst`` human Elo-band distribution so Probe B ROC-AUC drops
+       toward ~0.50 (pure source should not separate humans).
+    3. Records ``move_uci`` symmetrically across sources when ``include_move_uci=True``.
+    """
+    rng = random.Random(random_state)
+    session = requests.Session()
+
+    # Build local BOT rating map as fallback/seed alongside live online discovery.
+    local_bot_info: dict[str, dict] = {}
+    if not local_audit_df.empty:
+        for row in local_audit_df.itertuples(index=False):
+            if row.white_is_bot and row.white_user:
+                local_bot_info[row.white_user] = {
+                    "username": row.white_user,
+                    "rep_elo": row.white_elo,
+                    "elo_band": assign_elo_band(row.white_elo),
+                    "is_human_mimic_bot": is_human_mimic_bot_username(row.white_user),
+                }
+            if row.black_is_bot and row.black_user:
+                local_bot_info[row.black_user] = {
+                    "username": row.black_user,
+                    "rep_elo": row.black_elo,
+                    "elo_band": assign_elo_band(row.black_elo),
+                    "is_human_mimic_bot": is_human_mimic_bot_username(row.black_user),
+                }
+
+    if discover_online_bots:
+        print("  [api v2.5] Discovering online BOTs with ratings to target <2000 accounts...")
+        for info in fetch_online_bots_with_ratings(limit=max(120, n_low_elo_bot_users * 4), session=session):
+            local_bot_info.setdefault(info["username"], info)
+
+    # Prioritize <2000 non-mimic BOTs first, then capped mimic bots, then remaining bands.
+    low_non_mimic = [
+        b["username"]
+        for b in local_bot_info.values()
+        if b["elo_band"] in {"<1500", "1500-2000"} and not b["is_human_mimic_bot"]
+    ]
+    low_mimic = [
+        b["username"]
+        for b in local_bot_info.values()
+        if b["elo_band"] in {"<1500", "1500-2000"} and b["is_human_mimic_bot"]
+    ]
+    other_non_mimic = [
+        b["username"]
+        for b in local_bot_info.values()
+        if b["elo_band"] not in {"<1500", "1500-2000"} and not b["is_human_mimic_bot"]
+    ]
+    rng.shuffle(low_non_mimic)
+    rng.shuffle(low_mimic)
+    rng.shuffle(other_non_mimic)
+
+    selected_bots = (low_non_mimic + low_mimic[:max_mimic_bots])[:n_low_elo_bot_users]
+    if len(selected_bots) < n_low_elo_bot_users:
+        need = n_low_elo_bot_users - len(selected_bots)
+        selected_bots.extend(other_non_mimic[:need])
+
+    # Match lichess_api human Elo distribution to local_pgn_zst human-only games.
+    local_human_bands: Counter[str] = Counter()
+    if not local_audit_df.empty:
+        hum_audit = local_audit_df[local_audit_df["has_bot"] == 0]
+        for row in hum_audit.itertuples(index=False):
+            local_human_bands[assign_elo_band(row.white_elo)] += 1
+            local_human_bands[assign_elo_band(row.black_elo)] += 1
+
+    # Drop 'unknown' when allocating matched quotas across the 4 canonical Elo bands.
+    target_bands = [b for b in ("<1500", "1500-2000", "2000-2500", "2500+") if human_candidates_by_band.get(b)]
+    total_local_h = sum(local_human_bands.get(b, 0) for b in target_bands)
+    selected_humans: list[str] = []
+    used_humans: set[str] = set()
+    if target_bands and total_local_h > 0:
+        for band in target_bands:
+            weight = local_human_bands.get(band, 0) / total_local_h
+            target_n = max(1, int(round(n_human_users * weight)))
+            pool = sorted(human_candidates_by_band[band] - used_humans)
+            rng.shuffle(pool)
+            pick = pool[:target_n]
+            selected_humans.extend(pick)
+            used_humans.update(pick)
+    elif target_bands:
+        per_band = max(1, n_human_users // len(target_bands))
+        for band in target_bands:
+            pool = sorted(human_candidates_by_band[band] - used_humans)
+            rng.shuffle(pool)
+            pick = pool[:per_band]
+            selected_humans.extend(pick)
+            used_humans.update(pick)
+
+    audit_rows: list[dict] = []
+    move_rows_all: list[dict] = []
+    seen_ids = set(existing_game_ids)
+    api_idx = 0
+    fetched_bot_users = 0
+    fetched_human_users = 0
+
+    for label, users, cap in (
+        ("BOT (<2000 priority)", selected_bots, max_games_per_bot),
+        ("human (local-Elo-matched)", selected_humans, max_games_per_human),
+    ):
+        print(f"  [api v2.5] Fetching up to {cap} analyzed games for {len(users)} {label} accounts...")
+        for user in users:
+            games = fetch_lichess_user_games(
+                user,
+                max_games=cap,
+                delay_sec=delay_sec,
+                token=token,
+                session=session,
+            )
+            if not games:
+                continue
+            if label.startswith("BOT"):
+                fetched_bot_users += 1
+            else:
+                fetched_human_users += 1
+
+            for game in games:
+                api_idx += 1
+                audit_row, move_rows = extract_game_audit_and_moves(
+                    game,
+                    idx=20_000_000 + api_idx,
+                    source="lichess_api",
+                    min_moves=min_moves,
+                    include_move_uci=include_move_uci,
+                )
+                if audit_row is None:
+                    continue
+                gid = audit_row["game_id"]
+                if gid in seen_ids:
+                    continue
+                seen_ids.add(gid)
+                audit_rows.append(audit_row)
+                if move_rows:
+                    move_rows_all.extend(move_rows)
+
+    api_stats = {
+        "mode": "balance_v25",
         "bot_users_targeted": len(selected_bots),
         "bot_users_fetched": fetched_bot_users,
         "human_users_targeted": len(selected_humans),
@@ -763,6 +1008,24 @@ def build_bias_audit_report(
     if not top_bots.empty:
         lines.append("  Top 5 BOT usernames (matched player-games): " + ", ".join(f"{u}={c}" for u, c in top_bots.items()))
 
+    # (d) Source Balance & Human-Mimicry BOT Audit (v2.5)
+    lines.extend(["", "(d) Source Balance & Human-Mimicry BOT Audit (Matched Player-Games)", "-" * 78])
+    for src in ("local_pgn_zst", "lichess_api"):
+        s_pg = after_pg[after_pg["source"] == src]
+        if s_pg.empty:
+            continue
+        n_b = int((s_pg["is_bot"] == 1).sum())
+        n_h = int((s_pg["is_bot"] == 0).sum())
+        lines.append(f"  source={src:<14} | BOT_pg={n_b:>4} | human_pg={n_h:>5}")
+
+    mimic_series = tag_human_mimic_bots(after_pg)
+    n_mimic_pg = int(mimic_series.sum())
+    mimic_users = sorted(after_pg.loc[mimic_series, "player_username"].unique())
+    lines.append(
+        f"  is_human_mimic_bot=True: {n_mimic_pg} BOT player-games across {len(mimic_users)} account(s)"
+        + (f" ({', '.join(mimic_users[:10])})" if mimic_users else "")
+    )
+
     lines.append("")
     if val_test_shortfall:
         lines.append(
@@ -897,18 +1160,64 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Run streaming and print the bias audit report without writing the Parquet output.",
     )
+    parser.add_argument(
+        "--balance-v25",
+        action="store_true",
+        help=(
+            "v2.5 source-confound cleanup mode: pull diverse <2000 BOTs (capping human-mimicry bots) "
+            "and local-Elo-matched lichess_api humans to drive Probe B ROC-AUC toward ~0.50, "
+            "and record move_uci symmetrically for Maia scoring."
+        ),
+    )
+    parser.add_argument(
+        "--v25-low-elo-bot-users",
+        type=int,
+        default=40,
+        help="Number of diverse (<2000-prioritized) BOT accounts to fetch in --balance-v25 mode.",
+    )
+    parser.add_argument(
+        "--v25-api-human-users",
+        type=int,
+        default=80,
+        help="Number of local-Elo-matched human accounts to fetch in --balance-v25 mode.",
+    )
+    parser.add_argument(
+        "--v25-max-games-per-user",
+        type=int,
+        default=15,
+        help="Max games fetched per BOT account in --balance-v25 mode.",
+    )
+    parser.add_argument(
+        "--v25-max-human-games-per-user",
+        type=int,
+        default=10,
+        help="Max games fetched per human account in --balance-v25 mode.",
+    )
+    parser.add_argument(
+        "--v25-max-mimic-bots",
+        type=int,
+        default=4,
+        help="Cap on human-mimicry BOT accounts (maia*, leela*-humanized) in --balance-v25 mode.",
+    )
+    parser.add_argument(
+        "--include-move-uci",
+        action="store_true",
+        help="Include canonical UCI move strings (auto-enabled by --balance-v25 for Maia FEN replay).",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entry point for building the %eval subset and printing its audit."""
     args = parse_args(argv)
+    want_uci = bool(args.include_move_uci or args.balance_v25)
 
-    print(f"[stage 1] Streaming {args.input} (max_games={args.max_games})...")
+    print(f"[stage 1] Streaming {args.input} (max_games={args.max_games}, include_move_uci={want_uci})...")
     eval_moves_df, audit_games_df, loader_stats = stream_local_eval_games(
         pgn_path=args.input,
         max_games=args.max_games,
         min_moves=args.min_moves,
+        include_move_uci=want_uci,
     )
 
     api_stats: dict | None = None
@@ -923,7 +1232,36 @@ def main(argv: list[str] | None = None) -> int:
         or split_bot_counts["test"] < args.min_bot_per_split
     )
 
-    if args.force_api or (args.fetch_api and needs_api):
+    if args.balance_v25:
+        print(
+            "[stage 2 / --balance-v25] Pulling diverse <2000 BOTs and local-Elo-matched "
+            "lichess_api humans (symmetric move_uci capture enabled)..."
+        )
+        _, human_by_band = _collect_candidate_users(audit_games_df)
+        existing_ids = set(audit_games_df["game_id"]) if not audit_games_df.empty else set()
+        token = os.environ.get("LICHESS_TOKEN")
+
+        api_moves_df, api_audit_df, api_stats = fetch_api_backfill_v25(
+            existing_game_ids=existing_ids,
+            local_audit_df=audit_games_df,
+            human_candidates_by_band=human_by_band,
+            n_low_elo_bot_users=args.v25_low_elo_bot_users,
+            n_human_users=args.v25_api_human_users,
+            max_games_per_bot=args.v25_max_games_per_user,
+            max_games_per_human=args.v25_max_human_games_per_user,
+            max_mimic_bots=args.v25_max_mimic_bots,
+            delay_sec=args.api_delay_sec,
+            min_moves=args.min_moves,
+            random_state=args.seed,
+            token=token,
+            discover_online_bots=not args.no_discover_online_bots,
+            include_move_uci=want_uci,
+        )
+        if not api_moves_df.empty:
+            eval_moves_df = pd.concat([eval_moves_df, api_moves_df], ignore_index=True)
+        if not api_audit_df.empty:
+            audit_games_df = pd.concat([audit_games_df, api_audit_df], ignore_index=True)
+    elif args.force_api or (args.fetch_api and needs_api):
         print(
             f"[stage 2] Local val/test BOT counts={split_bot_counts} "
             f"(target >= {args.min_bot_per_split}); starting rate-limit-safe Lichess API backfill..."
@@ -951,11 +1289,16 @@ def main(argv: list[str] | None = None) -> int:
             random_state=args.seed,
             token=token,
             discover_online_bots=not args.no_discover_online_bots,
+            include_move_uci=want_uci,
         )
         if not api_moves_df.empty:
             eval_moves_df = pd.concat([eval_moves_df, api_moves_df], ignore_index=True)
         if not api_audit_df.empty:
             audit_games_df = pd.concat([audit_games_df, api_audit_df], ignore_index=True)
+
+    if not eval_moves_df.empty:
+        # Ensure is_human_mimic_bot is always present and strictly False for humans.
+        eval_moves_df["is_human_mimic_bot"] = tag_human_mimic_bots(eval_moves_df)
 
     eval_split_df = split_and_match_eval_dataset(
         eval_moves_df,

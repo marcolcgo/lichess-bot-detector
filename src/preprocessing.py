@@ -90,6 +90,7 @@ def expand_game_to_moves(
     idx: int,
     min_moves: int = 6,
     include_eval: bool = False,
+    include_move_uci: bool = False,
 ) -> list[dict]:
     """Expand one complete PGN game into move-level (ply) feature dicts.
 
@@ -170,6 +171,9 @@ def expand_game_to_moves(
         }
         if include_eval:
             row["eval_cp"] = parse_eval_cp(comments)
+        if include_move_uci:
+            # Record canonical UCI move (e.g., "e2e4") when requested for Maia FEN replay.
+            row["move_uci"] = node.move.uci() if node.move is not None else None
         rows.append(row)
         node = node.next()
 
