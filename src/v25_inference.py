@@ -16,6 +16,7 @@ Key design guarantees:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import io
 from pathlib import Path
 import re
@@ -28,6 +29,11 @@ import pandas as pd
 import requests
 
 from src.data_loader import VALID_RESULTS
+from src.elo_mapping import (
+    LIMITED_EVAL_BADGE_TEXT,
+    OOD_BADGE_TEXT,
+    map_chesscom_to_lichess_elo,
+)
 from src.fetch_eval_games import (
     assign_elo_band,
     inspect_game_annotations,
@@ -283,19 +289,43 @@ def _extract_san_and_fens(game: chess.pgn.Game) -> list[dict[str, str]]:
     return out
 
 
+def _detect_game_source(headers: chess.pgn.Headers, explicit_source: str = "auto") -> str:
+    """Detect whether a PGN game originates from Chess.com, Lichess, or a generic PGN."""
+    src = str(explicit_source or "auto").strip().lower()
+    if src in {"chesscom", "chess.com", "chess_com"}:
+        return "chesscom"
+    if src in {"lichess", "lichess.org"}:
+        return "lichess"
+    if src == "pgn":
+        return "pgn"
+    site_low = str(headers.get("Site") or "").lower()
+    link_low = str(headers.get("Link") or "").lower()
+    if "chess.com" in site_low or "chess.com" in link_low:
+        return "chesscom"
+    if "lichess.org" in site_low:
+        return "lichess"
+    return "pgn"
+
+
 def parse_pgn_text(
     pgn_text: str,
     min_post_open_plies: int = 11,
+    allow_missing_eval: bool = False,
+    source: str = "auto",
+    custom_elo_calibrator: Callable[[float, str], float] | None = None,
 ) -> dict[str, Any]:
     """Parse single- or multi-game PGN text into v2.5 move rows with strict annotation checks.
 
-    Never imputes missing ``%eval`` or ``%clk`` tags. Games missing either tag (or too
-    short to have post-opening moves after ply 10) are skipped with clear user warnings.
+    Never imputes or fabricates missing ``%eval`` or ``%clk`` tags. When
+    ``allow_missing_eval=True`` (used for Chess.com live lookups without Stockfish),
+    games with ``%clk`` but no ``%eval`` are kept with ``eval_cp = NaN`` and clearly
+    marked as limited clock-only games.
     """
     audit = {
         "total_games": 0,
         "valid_games": 0,
         "missing_eval_games": 0,
+        "limited_eval_games": 0,
         "missing_clk_games": 0,
         "too_short_games": 0,
         "parse_error_games": 0,
@@ -303,6 +333,7 @@ def parse_pgn_text(
     warnings: list[str] = []
     games_meta: list[dict[str, Any]] = []
     all_rows: list[dict[str, Any]] = []
+    detected_sources: set[str] = set()
 
     raw = (pgn_text or "").strip()
     if not raw:
@@ -312,7 +343,9 @@ def parse_pgn_text(
             "games_meta": [],
             "audit": audit,
             "warnings": [],
-            "error_message": "No PGN text provided. Paste a PGN, upload a .pgn file, or pick a built-in demo.",
+            "source_detected": "pgn",
+            "has_eval_coverage": "missing",
+            "error_message": "No PGN text provided. Paste a PGN, upload a .pgn file, or pick a built-in example.",
         }
 
     text_io = io.StringIO(raw)
@@ -333,9 +366,11 @@ def parse_pgn_text(
         black_user = (headers.get("Black") or "Black").strip() or "Black"
         orig_result = (headers.get("Result") or "*").strip()
         site_raw = (headers.get("Site") or "").strip()
-        site_url = site_raw if site_raw.startswith("http") else ""
+        link_raw = (headers.get("Link") or "").strip()
+        site_url = site_raw if site_raw.startswith("http") else (link_raw if link_raw.startswith("http") else "")
         tc_raw = (headers.get("TimeControl") or "?").strip()
         date_str = (headers.get("Date") or "").strip()
+        game_source = _detect_game_source(headers, explicit_source=source)
 
         n_moves, clk_moves, eval_moves, _ = inspect_game_annotations(game)
         has_eval = eval_moves > 0
@@ -348,7 +383,10 @@ def parse_pgn_text(
             audit["missing_eval_games"] += 1
         if not has_clk:
             audit["missing_clk_games"] += 1
-        if not (has_eval and has_clk):
+
+        if not has_clk:
+            continue
+        if not has_eval and not allow_missing_eval:
             continue
         if n_moves < min_post_open_plies:
             audit["too_short_games"] += 1
@@ -374,13 +412,45 @@ def parse_pgn_text(
             audit["parse_error_games"] += 1
             continue
 
+        # Map ratings per side once per game (identity for Lichess/PGN; piecewise for Chess.com).
+        white_elo_raw = move_rows[0]["player_elo"] if int(move_rows[0]["is_white"]) == 1 else move_rows[0]["opponent_elo"]
+        black_elo_raw = move_rows[0]["opponent_elo"] if int(move_rows[0]["is_white"]) == 1 else move_rows[0]["player_elo"]
+        tc_cat = str(move_rows[0].get("time_control_cat") or "other")
+        white_map = map_chesscom_to_lichess_elo(
+            white_elo_raw,
+            time_control=tc_cat,
+            source=game_source,
+            custom_calibrator=custom_elo_calibrator,
+        )
+        black_map = map_chesscom_to_lichess_elo(
+            black_elo_raw,
+            time_control=tc_cat,
+            source=game_source,
+            custom_calibrator=custom_elo_calibrator,
+        )
+
         # Restore original header value for display metadata.
         game_id = move_rows[0]["game_id"]
         for row, sf in zip(move_rows, san_fens):
             is_w = int(row["is_white"]) == 1
+            side_map = white_map if is_w else black_map
             row["player_username"] = white_user if is_w else black_user
             row["opponent_username"] = black_user if is_w else white_user
-            row["elo_band"] = assign_elo_band(row["player_elo"])
+            row["raw_player_elo"] = side_map["raw_elo"]
+            row["mapped_player_elo"] = side_map["mapped_elo"]
+            row["raw_elo_band"] = side_map["raw_elo_band"]
+            # Use the Lichess-equivalent band for Elo-normalized peer lookups while
+            # keeping the original rating available for transparency.
+            row["elo_band"] = side_map["elo_band"]
+            row["elo_offset_applied"] = side_map["offset_applied"]
+            row["elo_confidence_tier"] = side_map["confidence_tier"]
+            row["near_band_boundary"] = side_map["near_band_boundary"]
+            row["is_ood_source"] = side_map["is_out_of_distribution"]
+            row["ood_badge"] = side_map["ood_badge"]
+            row["elo_calibration_mode"] = side_map["calibration_mode"]
+            row["elo_tc_category"] = side_map["time_control_category"]
+            row["game_source"] = game_source
+            row["game_has_eval"] = has_eval
             row["source"] = "live_input"
             row["is_human_mimic_bot"] = bool(
                 row["is_bot"] == 1 and is_human_mimic_bot_username(row["player_username"])
@@ -394,6 +464,9 @@ def parse_pgn_text(
 
         all_rows.extend(move_rows)
         audit["valid_games"] += 1
+        if not has_eval:
+            audit["limited_eval_games"] += 1
+        detected_sources.add(game_source)
         games_meta.append(
             {
                 "game_id": game_id,
@@ -402,15 +475,38 @@ def parse_pgn_text(
                 "result": orig_result,
                 "site_url": site_url,
                 "time_control": tc_raw,
+                "time_control_cat": tc_cat,
                 "date": date_str,
                 "n_moves": n_moves,
                 "eval_moves": eval_moves,
                 "clk_moves": clk_moves,
+                "has_eval": has_eval,
+                "source": game_source,
             }
         )
 
-    # Build plain-English warnings whenever any game was skipped for missing annotations.
-    if audit["missing_eval_games"] > 0 or audit["missing_clk_games"] > 0:
+    # Determine overall %eval coverage for valid kept games.
+    if audit["valid_games"] == 0 or audit["limited_eval_games"] == audit["valid_games"]:
+        eval_coverage = "missing"
+    elif audit["limited_eval_games"] > 0:
+        eval_coverage = "partial"
+    else:
+        eval_coverage = "full"
+
+    source_detected = (
+        "chesscom"
+        if "chesscom" in detected_sources
+        else ("lichess" if "lichess" in detected_sources else "pgn")
+    )
+
+    # Build plain-English warnings whenever any game was skipped or lacks computer evals.
+    if audit["limited_eval_games"] > 0:
+        warnings.append(
+            f"{audit['limited_eval_games']} of {audit['valid_games']} game(s) do not include "
+            "computer move evaluations, so accuracy and human-move comparisons were skipped "
+            "for those games and only clock habits were checked (Experimental / Limited mode)."
+        )
+    if not allow_missing_eval and (audit["missing_eval_games"] > 0 or audit["missing_clk_games"] > 0):
         parts = []
         if audit["missing_eval_games"] > 0:
             parts.append(f"{audit['missing_eval_games']} missing %eval computer evaluations")
@@ -420,6 +516,10 @@ def parse_pgn_text(
             f"Skipped game(s): {', '.join(parts)}. Full 3-signal scoring requires "
             "computer-analyzed games with both %eval and %clk tags "
             "(on Lichess, click 'Request a computer analysis', then export PGN with clocks & evals)."
+        )
+    elif allow_missing_eval and audit["missing_clk_games"] > 0:
+        warnings.append(
+            f"Skipped {audit['missing_clk_games']} game(s) missing clock timestamps (%clk)."
         )
     if audit["too_short_games"] > 0:
         warnings.append(
@@ -435,7 +535,12 @@ def parse_pgn_text(
         if audit["total_games"] == 0:
             err = (
                 "No valid PGN game was detected. Check that your input starts with standard PGN "
-                "headers/moves and includes both [%eval ...] and [%clk ...] annotations."
+                "headers/moves and includes clock timestamps (and computer evaluations for full 3-signal checks)."
+            )
+        elif allow_missing_eval:
+            err = (
+                "None of the provided games had clock timestamps with enough post-opening moves "
+                "(analysis starts after move 6)."
             )
         else:
             err = (
@@ -450,6 +555,8 @@ def parse_pgn_text(
             "games_meta": games_meta,
             "audit": audit,
             "warnings": warnings,
+            "source_detected": source_detected,
+            "has_eval_coverage": eval_coverage,
             "error_message": err,
         }
 
@@ -459,6 +566,8 @@ def parse_pgn_text(
         "games_meta": games_meta,
         "audit": audit,
         "warnings": warnings,
+        "source_detected": source_detected,
+        "has_eval_coverage": eval_coverage,
         "error_message": None,
     }
 
@@ -517,9 +626,18 @@ def analyze_pgn_text(
     target_username: str | None = None,
     max_games: int = 10,
     top_k_moves: int = 3,
+    allow_missing_eval: bool = False,
+    source: str = "auto",
+    stockfish_status: dict[str, Any] | None = None,
+    custom_elo_calibrator: Callable[[float, str], float] | None = None,
 ) -> dict[str, Any]:
     """Run end-to-end v2.5 inference on single- or multi-game PGN text."""
-    parsed = parse_pgn_text(pgn_text)
+    parsed = parse_pgn_text(
+        pgn_text,
+        allow_missing_eval=allow_missing_eval,
+        source=source,
+        custom_elo_calibrator=custom_elo_calibrator,
+    )
     if not parsed["ok"]:
         return {
             "ok": False,
@@ -590,7 +708,7 @@ def analyze_pgn_text(
     ipr_z_df = bundle["ipr_normalizer"].transform(user_pg)
     inv_z_df = bundle["inv_complexity_normalizer"].transform(user_pg)
 
-    # Enrich per-game rows for timeline table/charts.
+    # Build per-game metadata table and full move lists for the clickable board.
     meta_by_id = {m["game_id"]: m for m in parsed["games_meta"]}
     per_game_rows: list[dict[str, Any]] = []
     for i, g in user_pg.iterrows():
@@ -608,6 +726,7 @@ def analyze_pgn_text(
                 "elo_band": str(g["elo_band"]),
                 "time_control": meta.get("time_control", ""),
                 "result": meta.get("result", ""),
+                "has_eval": bool(meta.get("has_eval", True)),
                 "bot_score": float(g["bot_score"]),
                 "n_moves_post_open": int(g["n_moves_post_open"]),
                 "n_crit_moves": int(g["n_crit_moves"]),
@@ -637,6 +756,7 @@ def analyze_pgn_text(
     # Attach live Maia probabilities + top human move SAN for each highlighted position.
     maia_available = bool(maia_status.get("available", False))
     top_moves_out: list[dict[str, Any]] = []
+    top_maia_by_ply: dict[int, dict[str, Any]] = {}
     for _, m in top_moves_df.iterrows():
         ply = int(m["ply"])
         move_no = (ply + 1) // 2
@@ -648,7 +768,7 @@ def analyze_pgn_text(
         maia_prob = float("nan")
         maia_top_san: str | None = None
         maia_top_prob = float("nan")
-        if maia_available and fen_before and move_uci:
+        if maia_available and fen_before and move_uci and np.isfinite(m.get("eval_cp", np.nan)):
             maia_prob, maia_top_san, maia_top_prob = _maia_move_detail(
                 scorer, fen_before, move_uci, top_band
             )
@@ -658,6 +778,13 @@ def analyze_pgn_text(
         eval_after = float(m["eval_cp"]) if np.isfinite(m.get("eval_cp", np.nan)) else float("nan")
         tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
         prev_delta = float(m["prev_eval_delta_cp"]) if np.isfinite(m.get("prev_eval_delta_cp", np.nan)) else float("nan")
+
+        top_maia_by_ply[ply] = {
+            "maia_prob": maia_prob,
+            "maia_top_san": maia_top_san,
+            "maia_top_prob": maia_top_prob,
+            "anomaly_reason": str(m.get("anomaly_reason", "")),
+        }
 
         top_moves_out.append(
             {
@@ -687,6 +814,111 @@ def analyze_pgn_text(
                 "maia_model_name": MAIA_ELO_BAND_TO_MODEL.get(top_band, MAIA_ELO_BAND_TO_MODEL["unknown"]),
             }
         )
+
+    # Build full move lists for every game of the selected player (for interactive move board).
+    game_moves_by_id: dict[str, list[dict[str, Any]]] = {}
+    for g_info in per_game_rows:
+        gid = g_info["game_id"]
+        g_is_white = 1 if g_info["color"] == "white" else 0
+        g_full = moves_df[moves_df["game_id"] == gid].copy()
+        if g_full.empty:
+            continue
+        g_ann = annotate_inverse_complexity_flags(annotate_move_eval_signals(g_full))
+        # Match top_moves for the top game; for other games flag top-3 player moves locally.
+        if gid == top_gid:
+            g_top_plies = {m["ply"] for m in top_moves_out}
+            g_reason_by_ply = {m["ply"]: m["anomaly_reason"] for m in top_moves_out}
+        else:
+            g_p_mv = g_ann[g_ann["is_white"] == g_is_white].copy()
+            g_sel = select_anomalous_moves(g_p_mv, top_k=top_k_moves)
+            g_top_plies = {int(r["ply"]) for _, r in g_sel.iterrows()} if not g_sel.empty else set()
+            g_reason_by_ply = (
+                {int(r["ply"]): str(r.get("anomaly_reason", "")) for _, r in g_sel.iterrows()}
+                if not g_sel.empty
+                else {}
+            )
+
+        mv_list: list[dict[str, Any]] = []
+        for _, m in g_ann.sort_values("ply").iterrows():
+            ply = int(m["ply"])
+            move_no = (ply + 1) // 2
+            is_w = int(m["is_white"]) == 1
+            cpl_cp = float(m["cpl_cp"]) if np.isfinite(m.get("cpl_cp", np.nan)) else float("nan")
+            prev_eval = float(m["prev_eval"]) if np.isfinite(m.get("prev_eval", np.nan)) else float("nan")
+            eval_after = float(m["eval_cp"]) if np.isfinite(m.get("eval_cp", np.nan)) else float("nan")
+            tt = float(m["think_time_sec"]) if np.isfinite(m.get("think_time_sec", np.nan)) else float("nan")
+            maia_extra = top_maia_by_ply.get(ply, {}) if gid == top_gid else {}
+
+            mv_list.append(
+                {
+                    "game_id": gid,
+                    "ply": ply,
+                    "move_no": move_no,
+                    "side_dot": "." if is_w else "...",
+                    "is_white": is_w,
+                    "is_selected_player_move": int(m["is_white"]) == g_is_white,
+                    "player_username": str(m.get("player_username", "")),
+                    "move_uci": str(m.get("move_uci") or ""),
+                    "move_san": str(m.get("move_san") or m.get("move_uci") or ""),
+                    "fen_before": str(m.get("fen_before") or ""),
+                    "fen_after": str(m.get("fen_after") or ""),
+                    "prev_eval": prev_eval,
+                    "eval_cp": eval_after,
+                    "cpl_cp": cpl_cp,
+                    "cpl_pawns": cpl_cp / 100.0 if np.isfinite(cpl_cp) else float("nan"),
+                    "think_time_sec": tt,
+                    "is_critical": bool(m.get("is_critical", False)),
+                    "is_sharp_critical": bool(m.get("is_sharp_critical", False)),
+                    "is_top_move": ply in g_top_plies,
+                    "anomaly_reason": g_reason_by_ply.get(ply, maia_extra.get("anomaly_reason", "")),
+                    "maia_prob": maia_extra.get("maia_prob", float("nan")),
+                    "maia_top_san": maia_extra.get("maia_top_san"),
+                    "maia_top_prob": maia_extra.get("maia_top_prob", float("nan")),
+                }
+            )
+        game_moves_by_id[gid] = mv_list
+
+    # Summarize Elo mapping and OOD / limited-eval status across the selected player's games.
+    sel_moves = moves_df[
+        (moves_df["player_username"].astype(str).str.strip().str.lower() == selected_lower)
+        & (moves_df["game_id"].isin({g["game_id"] for g in per_game_rows}))
+    ]
+    sel_game_first = sel_moves.drop_duplicates(subset=["game_id"])
+    raw_elos = sel_game_first["raw_player_elo"].to_numpy(dtype=float) if "raw_player_elo" in sel_game_first.columns else np.array([])
+    mapped_elos = sel_game_first["mapped_player_elo"].to_numpy(dtype=float) if "mapped_player_elo" in sel_game_first.columns else np.array([])
+    offsets = sel_game_first["elo_offset_applied"].to_numpy(dtype=float) if "elo_offset_applied" in sel_game_first.columns else np.array([])
+
+    raw_mean = float(np.nanmean(raw_elos)) if np.isfinite(raw_elos).any() else float("nan")
+    mapped_mean = float(np.nanmean(mapped_elos)) if np.isfinite(mapped_elos).any() else float("nan")
+    offset_mean = float(np.nanmean(offsets)) if np.isfinite(offsets).any() else 0.0
+    is_ood = bool(sel_game_first["is_ood_source"].any()) if "is_ood_source" in sel_game_first.columns else False
+    eval_coverage = str(parsed.get("has_eval_coverage", "full"))
+    is_limited_eval = eval_coverage != "full"
+
+    def _mode_str(col: str, fallback: str) -> str:
+        if col not in sel_game_first.columns or sel_game_first.empty:
+            return fallback
+        modes = sel_game_first[col].dropna().astype(str).mode()
+        return str(modes.iloc[0]) if not modes.empty else fallback
+
+    elo_mapping_summary = {
+        "source": str(parsed.get("source_detected", "pgn")),
+        "is_out_of_distribution": is_ood,
+        "ood_badge": OOD_BADGE_TEXT if is_ood else None,
+        "raw_mean_elo": raw_mean,
+        "mapped_mean_elo": mapped_mean,
+        "mean_offset_applied": offset_mean,
+        "raw_elo_band": _mode_str("raw_elo_band", assign_elo_band(raw_mean)),
+        "mapped_elo_band": str(acct_row.get("primary_elo_band", "unknown")),
+        "confidence_tier": _mode_str("elo_confidence_tier", "native_in_distribution"),
+        "near_band_boundary": bool(sel_game_first["near_band_boundary"].any()) if "near_band_boundary" in sel_game_first.columns else False,
+        "time_control_category": _mode_str("elo_tc_category", "default"),
+        "calibration_mode": _mode_str("elo_calibration_mode", "native"),
+        "has_eval_coverage": eval_coverage,
+        "is_limited_eval": is_limited_eval,
+        "limited_eval_badge": LIMITED_EVAL_BADGE_TEXT if is_limited_eval else None,
+        "stockfish_status": stockfish_status,
+    }
 
     # Account-mean summary metrics across the selected player's games.
     def _mean_col(frame: pd.DataFrame, col: str) -> float:
@@ -745,6 +977,9 @@ def analyze_pgn_text(
         "top_game_id": top_gid,
         "top_game_color": top_color,
         "top_moves": top_moves_out,
+        "top_game_moves": game_moves_by_id.get(top_gid, []),
+        "game_moves_by_id": game_moves_by_id,
+        "elo_mapping": elo_mapping_summary,
         "maia_status": maia_status,
         "audit": parsed["audit"],
         "warnings": parsed["warnings"],

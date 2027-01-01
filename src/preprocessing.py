@@ -19,21 +19,39 @@ _EVAL_RE = re.compile(r"%eval\s+(#?-?\d+(?:\.\d+)?)")
 
 
 def parse_time_control(time_control: str | None) -> tuple[float, float, str]:
-    """Parse a PGN TimeControl string like ``"180+2"`` into ``(base_sec, inc_sec, category)``.
+    """Parse a PGN TimeControl string like ``"180+2"`` or ``"180"`` into ``(base_sec, inc_sec, category)``.
 
-    Returns ``(np.nan, np.nan, "other")`` for missing, unlimited (``"-"``), or malformed values.
+    Chess.com PGNs omit ``+0`` for zero-increment live games (e.g., ``"600"``),
+    so plain non-negative numbers are treated as ``(base_sec, 0.0)``. Returns
+    ``(np.nan, np.nan, "other")`` for missing, unlimited (``"-"``), daily
+    (``"1/86400"``), or malformed values.
     """
-    if not time_control or "+" not in str(time_control):
+    if not time_control:
         return np.nan, np.nan, "other"
 
-    parts = str(time_control).strip().split("+")
-    if len(parts) != 2:
+    raw = str(time_control).strip()
+    if "+" in raw:
+        parts = raw.split("+")
+        if len(parts) != 2:
+            return np.nan, np.nan, "other"
+        try:
+            base_sec = float(parts[0])
+            inc_sec = float(parts[1])
+        except ValueError:
+            return np.nan, np.nan, "other"
+    elif "/" not in raw and raw not in {"-", "?"}:
+        # Plain numeric time control (common in Chess.com exports without "+0").
+        try:
+            base_sec = float(raw)
+        except ValueError:
+            return np.nan, np.nan, "other"
+        if not np.isfinite(base_sec) or base_sec < 0:
+            return np.nan, np.nan, "other"
+        inc_sec = 0.0
+    else:
         return np.nan, np.nan, "other"
 
-    try:
-        base_sec = float(parts[0])
-        inc_sec = float(parts[1])
-    except ValueError:
+    if not (np.isfinite(base_sec) and np.isfinite(inc_sec)) or base_sec < 0 or inc_sec < 0:
         return np.nan, np.nan, "other"
 
     # Match Lichess estimated-game-duration buckets (base + 40 * increment).
@@ -110,7 +128,14 @@ def expand_game_to_moves(
     black_is_bot = int(headers.get("BlackTitle") == "BOT")
 
     site = headers.get("Site", "")
-    game_id = site.rstrip("/").split("/")[-1] if "lichess.org" in site else f"game_{idx}"
+    link = headers.get("Link", "")
+    if "lichess.org" in site:
+        game_id = site.rstrip("/").split("/")[-1]
+    elif "chess.com" in link.lower():
+        # Chess.com puts the game URL in [Link "..."] while [Site "Chess.com"].
+        game_id = f"chesscom_{link.rstrip('/').split('/')[-1]}"
+    else:
+        game_id = f"game_{idx}"
 
     # Track each side's previous remaining clock to compute per-move think time.
     prev_clk = {True: base_sec, False: base_sec}
@@ -136,6 +161,11 @@ def expand_game_to_moves(
             prev_clk[mover_is_white] = clk_sec
         else:
             think_time = np.nan
+            # If base_sec was unavailable (e.g., unusual TimeControl header), seed
+            # prev_clk from this player's first observed clock timestamp so later
+            # moves still yield valid elapsed think times.
+            if np.isfinite(clk_sec) and not np.isfinite(p_clk):
+                prev_clk[mover_is_white] = clk_sec
 
         time_ratio = (
             clk_sec / base_sec

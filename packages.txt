@@ -1,0 +1,6 @@
+# Optional Streamlit Community Cloud system packages.
+# Keep commented out by default so Cloud builds stay fast and stable.
+# Uncomment the line below ONLY if you want optional local Stockfish %eval
+# enrichment on Chess.com games that do not already contain computer analysis.
+#
+# stockfish

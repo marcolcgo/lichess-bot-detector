@@ -233,8 +233,25 @@ def _build_accuracy_signal(
     metrics: dict[str, Any],
     band: str,
     ipr_stats: dict[str, dict[str, dict[str, float]]],
+    is_limited_eval: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Translate Signal 2 (Elo-Normalized Accuracy / IPR) into plain English in pawns."""
+    if is_limited_eval and not _is_finite(metrics.get("crit_cpl_mean", np.nan)) and not _is_finite(metrics.get("cpl_mean", np.nan)):
+        card = {
+            "key": "accuracy",
+            "title": "Accuracy vs. Rating Peers",
+            "badge": "No Computer Eval",
+            "severity": "neutral",
+            "gauge_pct": 0,
+            "player_metric_label": "Not available without computer analysis",
+            "peer_metric_label": "Add computer evals (or enable local Stockfish) for full accuracy checks",
+            "summary": (
+                "These games do not include computer evaluations, so move accuracy could not be checked."
+            ),
+        }
+        clause = "move accuracy was skipped because these games have no computer evaluations"
+        return card, clause
+
     band_txt = _band_label(band)
     b_ipr = ipr_stats.get(band, {})
     crit_cpl = float(metrics.get("crit_cpl_mean", np.nan))
@@ -318,7 +335,7 @@ def _build_accuracy_signal(
         "badge": badge,
         "severity": severity,
         "gauge_pct": gauge_pct,
-        "player_metric_label": " · ".join(player_parts) if player_parts else "Not enough eval data",
+        "player_metric_label": " · ".join(player_parts) if player_parts else "Not enough game evaluation data",
         "peer_metric_label": f"Typical {band_txt} human: " + (" · ".join(peer_parts) if peer_parts else "n/a"),
         "summary": summary,
     }
@@ -328,12 +345,30 @@ def _build_accuracy_signal(
 def _build_maia_signal(
     metrics: dict[str, Any],
     maia_status: dict[str, Any],
+    is_limited_eval: bool = False,
 ) -> tuple[dict[str, Any], str]:
     """Translate Signal 3 (Maia Human-vs-Engine Divergence) into plain English."""
     maia_prob = float(metrics.get("maia_mean_prob", np.nan))
     inhuman_rate = float(metrics.get("maia_inhuman_rate", np.nan))
     inhuman_cnt = int(round(float(metrics.get("maia_inhuman_count", 0.0))))
     n_scored = int(metrics.get("n_maia_scored", 0))
+
+    if is_limited_eval and n_scored == 0:
+        card = {
+            "key": "maia",
+            "title": "Human-Like vs. Engine-Like Choices",
+            "badge": "Needs Computer Eval",
+            "severity": "neutral",
+            "gauge_pct": 0,
+            "player_metric_label": "Skipped (no computer analysis in games)",
+            "peer_metric_label": "Compares top turning-point moves once computer evals are present",
+            "summary": (
+                "Maia compares the sharpest turning points in a game, so it is skipped when "
+                "games only contain clock timestamps."
+            ),
+        }
+        clause = "human-move comparison (Maia) was skipped because computer evaluations were missing"
+        return card, clause
 
     if not maia_status.get("available", False) or n_scored == 0 or not _is_finite(maia_prob):
         card = {
@@ -424,10 +459,14 @@ def _build_dynamic_explanation(
             sentences.append(f"Additionally, {acc_clause}.")
         elif acc_card["severity"] == "low":
             sentences.append(f"That held even though {acc_clause}.")
+        elif acc_card["severity"] == "neutral":
+            sentences.append(f"Note: {acc_clause}.")
         if maia_card["severity"] in ("high", "medium"):
             sentences.append(f"On top of that, {maia_clause}.")
-        elif maia_card["severity"] == "neutral":
+        elif maia_card["severity"] == "neutral" and acc_card["severity"] != "neutral":
             sentences.append(f"Note: {maia_clause}.")
+        elif maia_card["severity"] == "neutral":
+            sentences.append(f"Because of that, this is a limited clock-only screen.")
         if n_games == 1:
             sentences.append("Because this is a single game, treat it as a prompt to check 3–10 more games.")
         return " ".join(sentences)
@@ -491,18 +530,20 @@ def _format_move_caption(m: dict[str, Any], maia_available: bool) -> dict[str, s
         if cp_val < 0.02:
             eval_drop_label = "0.00 pawns lost (engine's top choice)"
         elif cp_val >= 9.95:
-            eval_drop_label = "Huge eval swing / missed mate"
+            eval_drop_label = "Huge position swing / missed mate"
         else:
             eval_drop_label = f"{cp_val:.2f} pawns lost"
     else:
-        eval_drop_label = "Eval unavailable"
+        eval_drop_label = "No computer analysis"
 
     think_time_label = f"{float(m['think_time_sec']):.1f}s think" if _is_finite(m.get("think_time_sec")) else "Clock n/a"
 
     mp = m.get("maia_prob", np.nan)
     top_san = m.get("maia_top_san")
     top_p = m.get("maia_top_prob", np.nan)
-    if not maia_available or not _is_finite(mp):
+    if not _is_finite(m.get("eval_cp", np.nan)):
+        maia_caption = "Clock-only move (no computer analysis)"
+    elif not maia_available or not _is_finite(mp):
         maia_caption = "Maia unavailable offline"
     else:
         mp_pct = round(float(mp) * 100)
@@ -526,6 +567,168 @@ def _format_move_caption(m: dict[str, Any], maia_available: bool) -> dict[str, s
     }
 
 
+def build_move_note(
+    move: dict[str, Any],
+    maia_available: bool = False,
+    selected_player: str | None = None,
+) -> str:
+    """Build a friendly, jargon-free chess note for any clicked move on the board."""
+    move_label = f"{move['move_no']}{move['side_dot']} {move['move_san']}"
+    mover = str(move.get("player_username") or ("White" if move.get("is_white", True) else "Black"))
+    side_word = "White" if move.get("is_white", True) else "Black"
+    is_focus = bool(move.get("is_selected_player_move", False)) or (
+        selected_player is not None and mover.lower() == str(selected_player).strip().lower()
+    )
+    who = f"{mover} ({side_word})" if not is_focus else f"{mover} ({side_word}, inspected player)"
+
+    parts: list[str] = [f"{move_label} played by {who}."]
+
+    # Describe think time naturally.
+    tt = move.get("think_time_sec", np.nan)
+    if _is_finite(tt):
+        t_val = float(tt)
+        if t_val < 1.0:
+            parts.append(f"Instant move ({t_val:.1f}s on the clock).")
+        elif t_val < 3.0:
+            parts.append(f"Quick move ({t_val:.1f}s think).")
+        else:
+            parts.append(f"Took {t_val:.1f}s to decide.")
+    else:
+        parts.append("No clock time recorded for this move.")
+
+    # Describe move quality in pawns (or note clearly when missing computer eval).
+    cpl_pawns = move.get("cpl_pawns", np.nan)
+    ply = int(move.get("ply", 0))
+    if _is_finite(cpl_pawns):
+        cp_v = float(cpl_pawns)
+        if cp_v < 0.02:
+            parts.append("Matches the engine's top choice (0.00 pawns lost).")
+        elif cp_v <= 0.15:
+            parts.append(f"Very accurate move (only {cp_v:.2f} pawns lost).")
+        elif cp_v <= 0.60:
+            parts.append(f"Solid playable move ({cp_v:.2f} pawns lost).")
+        elif cp_v <= 1.99:
+            parts.append(f"Inaccuracy or mistake ({cp_v:.2f} pawns lost).")
+        else:
+            parts.append(f"Major blunder ({cp_v:.2f} pawns lost).")
+
+        if move.get("is_sharp_critical"):
+            parts.append("This came at a sharp turning point where the game swung noticeably.")
+        elif move.get("is_critical") and ply > 10:
+            parts.append("Balanced critical moment where every tempo matters.")
+        elif ply <= 10:
+            parts.append("Opening move (excluded from the main pacing and accuracy screen).")
+    else:
+        if ply <= 10:
+            parts.append("Opening move — no computer evaluation included.")
+        else:
+            parts.append("No computer evaluation for this move (clock-only view).")
+
+    # Add human-likeness insight if Maia scored this exact move.
+    mp = move.get("maia_prob", np.nan)
+    if maia_available and _is_finite(mp) and _is_finite(move.get("eval_cp", np.nan)):
+        mp_pct = round(float(mp) * 100)
+        top_san = move.get("maia_top_san")
+        top_p = move.get("maia_top_prob", np.nan)
+        if float(mp) < 0.10 and _is_finite(move.get("cpl_cp")) and float(move["cpl_cp"]) <= 10.0:
+            extra = (
+                f" — humans at this level usually picked {top_san} ({round(float(top_p) * 100)}%)"
+                if top_san and _is_finite(top_p)
+                else ""
+            )
+            parts.append(
+                f"Rare engine-only find: players at this rating choose it only ~{mp_pct}% of the time{extra}."
+            )
+        elif float(mp) >= 0.20:
+            parts.append(f"Natural human instinct (~{mp_pct}% human likelihood).")
+        else:
+            extra = f" (most common human try: {top_san})" if top_san else ""
+            parts.append(f"Less common human try (~{mp_pct}% likelihood){extra}.")
+
+    return " ".join(parts)
+
+
+def select_board_move_state(
+    game_moves: list[dict[str, Any]],
+    selected_ply: int | None = None,
+    orientation_white: bool = True,
+    board_size: int = 400,
+    default_to_critical: bool = True,
+    maia_available: bool = False,
+    selected_player: str | None = None,
+) -> dict[str, Any]:
+    """Resolve the active move, render its highlighted SVG board, and return its note."""
+    if not game_moves:
+        return {
+            "selected_ply": None,
+            "selected_index": -1,
+            "total_moves": 0,
+            "prev_ply": None,
+            "next_ply": None,
+            "move": None,
+            "move_label": "",
+            "move_note": "No moves available to display.",
+            "board_svg": "",
+            "is_critical": False,
+            "is_top_move": False,
+        }
+
+    chosen_idx: int | None = None
+    if selected_ply is not None:
+        for i, mv in enumerate(game_moves):
+            if int(mv["ply"]) == int(selected_ply):
+                chosen_idx = i
+                break
+
+    if chosen_idx is None and default_to_critical:
+        for i, mv in enumerate(game_moves):
+            if mv.get("is_top_move"):
+                chosen_idx = i
+                break
+    if chosen_idx is None and default_to_critical:
+        for i, mv in enumerate(game_moves):
+            if mv.get("is_sharp_critical") or mv.get("is_critical"):
+                chosen_idx = i
+                break
+    if chosen_idx is None:
+        chosen_idx = 0
+
+    active = game_moves[chosen_idx]
+    svg = ""
+    if active.get("fen_before") and active.get("move_uci"):
+        try:
+            svg = render_move_board_svg(
+                fen_before=active["fen_before"],
+                move_uci=active["move_uci"],
+                orientation_white=orientation_white,
+                size=board_size,
+            )
+        except ValueError:
+            svg = ""
+
+    note = active.get("move_note") or build_move_note(
+        active,
+        maia_available=maia_available,
+        selected_player=selected_player,
+    )
+    prev_ply = int(game_moves[chosen_idx - 1]["ply"]) if chosen_idx > 0 else None
+    next_ply = int(game_moves[chosen_idx + 1]["ply"]) if chosen_idx + 1 < len(game_moves) else None
+
+    return {
+        "selected_ply": int(active["ply"]),
+        "selected_index": chosen_idx,
+        "total_moves": len(game_moves),
+        "prev_ply": prev_ply,
+        "next_ply": next_ply,
+        "move": active,
+        "move_label": f"{active['move_no']}{active['side_dot']} {active['move_san']}",
+        "move_note": note,
+        "board_svg": svg,
+        "is_critical": bool(active.get("is_critical", False)),
+        "is_top_move": bool(active.get("is_top_move", False)),
+    }
+
+
 def build_plain_english_report(
     analysis_result: dict[str, Any],
     bundle: dict[str, Any],
@@ -536,6 +739,26 @@ def build_plain_english_report(
     band = str(analysis_result["primary_elo_band"])
     metrics = analysis_result["account_metrics"]
     maia_status = analysis_result["maia_status"]
+    elo_mapping = analysis_result.get("elo_mapping") or {
+        "source": "lichess",
+        "is_out_of_distribution": False,
+        "ood_badge": None,
+        "raw_mean_elo": analysis_result.get("mean_elo"),
+        "mapped_mean_elo": analysis_result.get("mean_elo"),
+        "mean_offset_applied": 0.0,
+        "raw_elo_band": band,
+        "mapped_elo_band": band,
+        "confidence_tier": "native_in_distribution",
+        "near_band_boundary": False,
+        "time_control_category": "default",
+        "calibration_mode": "native",
+        "has_eval_coverage": "full",
+        "is_limited_eval": False,
+        "limited_eval_badge": None,
+        "stockfish_status": None,
+    }
+    is_limited_eval = bool(elo_mapping.get("is_limited_eval", False))
+    is_ood = bool(elo_mapping.get("is_out_of_distribution", False))
 
     verdict, threshold_used, display_score = determine_verdict(
         n_games_used=n_games,
@@ -554,8 +777,13 @@ def build_plain_english_report(
         metrics=metrics,
         band=band,
         ipr_stats=bundle["elo_band_baseline_stats"],
+        is_limited_eval=is_limited_eval,
     )
-    maia_card, maia_clause = _build_maia_signal(metrics=metrics, maia_status=maia_status)
+    maia_card, maia_clause = _build_maia_signal(
+        metrics=metrics,
+        maia_status=maia_status,
+        is_limited_eval=is_limited_eval,
+    )
 
     explanation = _build_dynamic_explanation(
         verdict=verdict,
@@ -568,11 +796,26 @@ def build_plain_english_report(
         acc_clause=acc_clause,
         maia_clause=maia_clause,
     )
+    if is_ood:
+        raw_e = elo_mapping.get("raw_mean_elo")
+        map_e = elo_mapping.get("mapped_mean_elo")
+        if _is_finite(raw_e) and _is_finite(map_e):
+            explanation += (
+                f" Note: Chess.com games are outside the Lichess training set — "
+                f"the ~{round(float(raw_e))} Chess.com rating was translated to an estimated "
+                f"~{round(float(map_e))} Lichess rating for peer comparison."
+            )
 
     maia_available = bool(maia_status.get("available", False))
+    player_name = str(analysis_result["selected_player"])
     top_moves_enriched: list[dict[str, Any]] = []
     for m in analysis_result.get("top_moves", []):
         captions = _format_move_caption(m, maia_available=maia_available)
+        note = build_move_note(
+            {**m, "player_username": player_name, "is_selected_player_move": True},
+            maia_available=maia_available,
+            selected_player=player_name,
+        )
         svg_markup = ""
         if m.get("fen_before") and m.get("move_uci"):
             try:
@@ -584,7 +827,24 @@ def build_plain_english_report(
                 )
             except ValueError:
                 svg_markup = ""
-        top_moves_enriched.append({**m, **captions, "board_svg": svg_markup})
+        top_moves_enriched.append({**m, **captions, "move_note": note, "board_svg": svg_markup})
+
+    # Attach plain-English move notes to every ply across analyzed games for the clickable board.
+    raw_game_moves = analysis_result.get("game_moves_by_id") or {}
+    game_moves_enriched: dict[str, list[dict[str, Any]]] = {}
+    for gid, mv_list in raw_game_moves.items():
+        game_moves_enriched[gid] = [
+            {
+                **mv,
+                "move_label": f"{mv['move_no']}{mv['side_dot']} {mv['move_san']}",
+                "move_note": build_move_note(
+                    mv,
+                    maia_available=maia_available,
+                    selected_player=player_name,
+                ),
+            }
+            for mv in mv_list
+        ]
 
     technical_stats = {
         "verdict": verdict,
@@ -611,10 +871,11 @@ def build_plain_english_report(
         "maia_inhuman_rate": metrics.get("maia_inhuman_rate"),
         "n_maia_scored": metrics.get("n_maia_scored"),
         "maia_status_reason": maia_status.get("reason", maia_status.get("message", "")),
+        "elo_mapping": elo_mapping,
     }
 
     return {
-        "player": analysis_result["selected_player"],
+        "player": player_name,
         "available_players": analysis_result["available_players"],
         "elo_band": band,
         "elo_band_label": _band_label(band),
@@ -629,6 +890,8 @@ def build_plain_english_report(
         "top_game_id": analysis_result.get("top_game_id", ""),
         "top_game_color": analysis_result.get("top_game_color", ""),
         "top_moves": top_moves_enriched,
+        "game_moves_by_id": game_moves_enriched,
+        "elo_mapping": elo_mapping,
         "maia_available": maia_available,
         "maia_message": maia_status.get("message", ""),
         "warnings": analysis_result.get("warnings", []),
@@ -646,11 +909,18 @@ def format_plain_english_cli(report: dict[str, Any], show_technical: bool = Fals
     n_g = int(report["n_games_used"])
     g_word = "game" if n_g == 1 else "games"
 
+    elo_mapping = report.get("elo_mapping") or {}
+    badge_parts = []
+    if elo_mapping.get("ood_badge"):
+        badge_parts.append(str(elo_mapping["ood_badge"]))
+    if elo_mapping.get("limited_eval_badge"):
+        badge_parts.append(str(elo_mapping["limited_eval_badge"]))
+
     lines = [
         "=" * 76,
         f"CHESS BOT DETECTOR (v2.5) | {report['player']} ({elo_str}, {n_g} {g_word})",
         "=" * 76,
-        f"VERDICT: {report['verdict'].upper()}",
+        f"VERDICT: {report['verdict'].upper()}" + (f"  [{' | '.join(badge_parts)}]" if badge_parts else ""),
         "",
         report["explanation"],
     ]
@@ -691,10 +961,11 @@ def format_plain_english_cli(report: dict[str, Any], show_technical: bool = Fals
 
     if show_technical:
         t = report["technical_stats"]
+        em = t.get("elo_mapping") or {}
         lines.extend(
             [
                 "",
-                "Technical Stats (z-scores / entropy / log-odds)",
+                "Technical Stats (z-scores / entropy / log-odds / Elo mapping)",
                 "-" * 76,
                 f"  Score vs. threshold : {_fmt_stat(t['display_score'], '.4f')} vs {_fmt_stat(t['threshold_used'], '.4f')}",
                 f"  Rollup log-odds     : {_fmt_stat(t['account_log_odds'], '+.2f')} (alpha={t['damping_alpha']:.2f}, prior={t['prior_bot_rate']:.4f})",
@@ -702,6 +973,7 @@ def format_plain_english_cli(report: dict[str, Any], show_technical: bool = Fals
                 f"  Sharp <2s z         : {_fmt_stat(t['frac_sharp_crit_under_2s_z'], '+.2f')} | trivial/crit ratio z={_fmt_stat(t['trivial_vs_crit_time_ratio_z'], '+.2f')}",
                 f"  CPL mean z          : {_fmt_stat(t['cpl_mean_z'], '+.2f')} | crit CPL mean z={_fmt_stat(t['crit_cpl_mean_z'], '+.2f')} | crit exact z={_fmt_stat(t['crit_frac_cpl_le_10_z'], '+.2f')}",
                 f"  Maia mean prob      : {_fmt_stat(t['maia_mean_prob'], '.3f')} | inhuman rate={_fmt_stat(t['maia_inhuman_rate'], '.3f')} ({int(round(t['maia_inhuman_count']))}/{int(t['n_maia_scored'])})",
+                f"  Source / Elo mapping: source={em.get('source', 'n/a')} | raw={_fmt_stat(em.get('raw_mean_elo'), '.0f')} -> mapped={_fmt_stat(em.get('mapped_mean_elo'), '.0f')} (offset={_fmt_stat(em.get('mean_offset_applied'), '+.0f')}, band={em.get('mapped_elo_band', 'n/a')}, conf={em.get('confidence_tier', 'n/a')})",
             ]
         )
 

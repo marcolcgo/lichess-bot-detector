@@ -60,10 +60,34 @@ streamlit run app.py
 python -m src.cli --demo bot
 python -m src.cli --demo human2500 --technical
 python -m src.cli --username BattleBornThe1st --max-games 5
+python -m src.cli --chesscom Hikaru --time-control blitz --max-games 5
+python -m src.cli --chesscom Hikaru --time-control blitz --stockfish-eval
 python -m src.cli --pgn path/to/analyzed_game.pgn
 ```
 
-Both the web app and CLI support two live input modes (**Lichess username lookup** for 1–10 recent analyzed games with `%eval`/`%clk`, and **paste/upload single- or multi-game PGN**) plus three one-click built-in sample demos reconstructed from the held-out test split (`src/v25_samples.py`).
+Both the web app and CLI support three live input modes (**Lichess username lookup** for 1–10 recent analyzed games with `%eval`/`%clk`, **Chess.com username lookup** via the Published Data API with optional time-control filtering and optional local Stockfish `%eval` enrichment, and **paste/upload single- or multi-game PGN**) plus three one-click built-in sample demos reconstructed from the held-out test split (`src/v25_samples.py`).
+
+## Chess.com Support, Out-of-Distribution Caveats & Elo Mapping
+
+Chess.com lookups (`src/chesscom_client.py`) use `https://api.chess.com/pub/player/{username}/games/archives` and monthly endpoints with a clear `User-Agent`, `@st.cache_data(ttl=600)` caching in `app.py`, and friendly error handling for `404`, `429`, timeouts, and empty archives.
+
+- **Missing `%eval` transparency (zero fabrication):** Most Chess.com PGN exports include `%clk` timestamps without `%eval` evaluations. Games lacking `%eval` are **never** filled with synthetic values — they are clearly marked **`Experimental / Limited (Clock-Only)`**, and accuracy/Maia cards explain that computer evaluations are absent. Enable optional local Stockfish enrichment (`--stockfish-eval` in CLI or the checkbox in `app.py`) when a Stockfish binary is installed locally. `packages.txt` keeps `stockfish` commented out by default so Streamlit Cloud builds stay fast and stable.
+- **Piecewise, time-control-aware Elo mapping (`src/elo_mapping.py`):** Because v2.5 was trained strictly on Lichess games (Glicko-2), Chess.com ratings (Glicko-1) are mapped through a strictly increasing piecewise curve by live time control (`bullet`, `blitz`, `rapid`, `classical`) whose offset narrows toward parity above 2200 Elo. Every Chess.com lookup displays an explicit **`Experimental / Out-of-Distribution`** badge, `confidence_tier`, and raw → estimated Lichess rating. Optional hooks (`fit_user_elo_mapping`, `fit_user_domain_calibrator`) support user-supplied paired ratings or verified labeled games with group-aware splits — no fabricated BOT labels.
+- **Jargon-free Tab 1 & Interactive Move Explorer:** Tab 1 keeps verdicts, signal cards, and move notes written for everyday chess players (no z-scores, entropy, lag-1 autocorr, log-odds, or calibration jargon). Clicking any standout turning point or move (`1. e4`, `1... d5`, etc.) updates the highlighted SVG board and plain-English move note. Technical stats, Elo-mapping details, sensitivity results, and benchmarks live in **Tab 2 (How It Works & Benchmarks)**.
+
+### Elo-Mapping Sensitivity & Band-Invariance Check (Held-Out Test Split)
+
+Evaluated on held-out `test` split (`eval_subset_v25.parquet`, `941` games / `1,880` player-games) against raw (`+0`) ratings without modifying the frozen v2.5 bundle (`models/v25_ipr_detector.joblib`):
+
+| Scenario | Band Changes | Maia Band Changes | `cpl_*_z` Mean \|Δ\| | `inv_complexity_*_z` Mean \|Δ\| | Human FPR | 2500+ Human FPR | BOT Recall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `raw (+0)` | `0.0%` | `0.0%` | `0.000` | `0.000` | `0.53%` | `2.08%` | `80.54%` |
+| `+100 Elo` | `15.7%` | `14.4%` | `0.042` | `0.063` | `0.53%` | `1.37%` | `80.54%` |
+| `+200 Elo` | `34.5%` | `31.5%` | `0.095` | `0.126` | `0.47%` | `1.96%` | `79.46%` |
+| `+300 Elo` | `52.8%` | `47.1%` | `0.150` | `0.185` | `0.47%` | `1.38%` | `76.76%` |
+| **Piecewise Mapped (Chess.com→Lichess)** | **`32.1%`** | **`31.8%`** | **`0.092`** | **`0.115`** | **`0.47%`** | **`1.85%`** | **`78.38%`** |
+
+A flat `+300 Elo` offset flips **52.8%** of bands and drops BOT recall by **3.8 percentage points** (`80.54% → 76.76%`), whereas the piecewise time-control-aware curve keeps human FPR at `0.47%` and limits band/feature drift.
 
 ## Streamlit Community Cloud Deployment Notes
 
@@ -81,11 +105,14 @@ Our earlier v1 baseline (`MAX_GAMES = 25,000`, timing only, no `%eval`) achieved
 ## Repository Layout
 
 ```text
-app.py                         # Chess-player-friendly Streamlit web app
-src/v25_inference.py           # Live Lichess/PGN ingestion, Maia on-demand loader & scoring
-src/v25_explainer.py           # Plain-English verdict/signal translator & chess.svg renderer
+app.py                         # Jargon-free Tab 1 + interactive board; Tab 2 stats & benchmarks
+packages.txt                   # Optional commented Cloud apt config (stockfish off by default)
+src/chesscom_client.py         # Polite Chess.com PubAPI client & optional local Stockfish helper
+src/elo_mapping.py             # Piecewise time-control Elo mapper, calibration hook & sensitivity
+src/v25_inference.py           # Live Lichess/Chess.com/PGN ingestion, Maia loader & move lists
+src/v25_explainer.py           # Plain-English verdicts, move notes & SVG board state selector
 src/v25_samples.py             # 3 built-in held-out test-set sample PGN demos
-src/cli.py                     # Minimal CLI (--username, --pgn, --demo)
+src/cli.py                     # Minimal CLI (--username, --chesscom, --pgn, --demo)
 src/v25_features.py            # v2.5 signature feature engineering & artifact export
 src/v25_rollup.py              # Damped Bayesian log-odds multi-game account rollup
 src/v2_features.py             # v2 timing + Elo-band IPR features
