@@ -1,81 +1,107 @@
 # chess-ml
 
-Human vs. Engine (BOT) chess player-game detector conditioned on player rating (Elo), built with strict game-level leakage prevention and interpretable behavioral signals.
+Human vs. Engine (BOT) chess player-game detector conditioned on player rating (Elo), built with strict leakage prevention, interpretable chess-player signals, a Streamlit web app, and a lightweight CLI.
 
-## Objective
+## Final v2.5 Detector — Architecture & Benchmarks
 
-Detect whether a player-game (`(game_id, color)`) was played by a human or an engine/BOT while accounting for player strength (Elo rating):
+The frozen **v2.5** detector (`models/v25_ipr_detector.joblib`, 657 KB) combines three complementary signals using a username-grouped, Platt-sigmoid-calibrated `XGBClassifier` (`30` features, **zero** game-format metadata, **zero** `%eval`/`%clk` imputation):
 
-- **`0`** — Human
-- **`1`** — Engine / BOT
+1. **Clock & Pacing Habits** — Post-opening (`ply > 10`) think-time entropy, lag-1 autocorrelation, complexity-time correlation, clock-pressure shift, plus Elo-normalized inverse-complexity timing (`frac_sharp_crit_under_2s_z`, `trivial_vs_crit_time_ratio_z`) so fast `2500+` bullet humans are judged against `2500+` peers.
+2. **Accuracy vs. Rating Peers (IPR)** — Overall and critical-position (`|prev_eval| <= 3.0` pawns) centipawn loss, near-exact (`<= 10 cp`) rate, and blunder rate converted to train-only human Elo-band z-scores.
+3. **Human-Like vs. Engine-Like Choices (Maia)** — Top-5 highest-leverage critical moves scored with band-matched **Maia** ONNX models (`maia-1300/1500/1700/1900`), measuring mean human move probability and engine-only finds (`P_maia < 0.10` and `CPL <= 10 cp`).
 
-## v1 Baseline Results — Behavioral Timing (`06_eval_and_test.ipynb`)
+### Multi-Game Account Rollup (`α = 0.70`)
 
-Our completed v1 baseline trains `XGBClassifier` on post-opening (`ply >= 11`) player-game timing aggregates **without** game-format metadata (`inc_sec`, `base_sec`, `time_control_cat`), using Elo-matched 10× downsampling strictly inside the training split and freezing a validation-tuned threshold `t* = 0.8100` (chosen on `val_pg_df` for `≤ 1%` human FPR in the `2500+` Elo band).
-
-Dataset slice: `MAX_GAMES = 25,000` (`24,824` games kept; `1,667,924` moves) → Train `1,827` player-games (`9.25%` BOT), Val `9,838` (`0.7319%` BOT), Held-out Test `9,875` (`0.6785%` BOT, `67` BOT / `9,808` human).
-
-### Held-Out Test (`test_pg_df`, evaluated once)
-
-| Model | Threshold | PR-AUC | Lift vs. Base (`0.0068`) | BOT Precision | BOT Recall | BOT F1 | Macro F1 |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `DummyClassifier(most_frequent)` | — | `0.0068` | `1.0x` | `0.0000` | `0.0000` | `0.0000` | `0.4983` |
-| Player-game XGB (timing, no format) | `0.5000` (default) | `0.7543` | `111.2x` | `0.3484` | `0.8060` | `0.4865` | `0.7403` |
-| Player-game XGB (timing, no format) | `0.8100` (val-tuned `t*`) | **`0.7543`** | **`111.2x`** | **`0.6104`** | **`0.7015`** | **`0.6528`** | **`0.8251`** |
-
-Weighted F1 at `t* = 0.8100`: `0.9951` (human precision `0.9980`, recall `0.9969`, F1 `0.9974`).
-
-### Held-Out Test Elo-Band Slices (`t* = 0.8100`)
-
-Human FPR stays **below 1% across all four Elo bands**:
-
-| Elo Band | Player-Games | True BOT | Human FP | Human FPR | BOT Precision | BOT Recall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `<1500` | `3,494` | `11` | `3` | `0.09%` | `0.7692` | `0.9091` |
-| `1500–2000` | `4,408` | `22` | `12` | `0.27%` | `0.5200` | `0.5909` |
-| `2000–2500` | `1,821` | `12` | `14` | `0.77%` | `0.3333` | `0.5833` |
-| `2500+` | `152` | `22` | `1` | `0.77%` | `0.9444` | `0.7727` |
-
-### Key v1 Limitation: `%eval` BOT Scarcity
-
-In the `MAX_GAMES = 25,000` slice, Lichess `%eval` annotations (user-requested engine analysis) covered `2,349 / 24,651` human games (`9.53%`) but only **`9 / 173` BOT games (`5.20%`)**. After splitting by `game_id`, the `has_eval` subset contained only `9` BOT player-games in train, **`1` BOT player-game in validation** (`975` total), and `3` in test (`900` total) — too sparse to reliably evaluate centipawn-loss (CPL) features in v1.
-
-## v2 Roadmap — Inspectable Two-Signal Detector (IPR-Inspired)
-
-v2 builds an Intrinsic Performance Rating (IPR)–inspired, inspectable detector combining **behavioral timing cadence** with **move-quality consistency**:
-
-1. **Stream a larger game slice for `%eval` BOT support:** Scale beyond `MAX_GAMES = 25,000` via streaming PGN ingestion until the `has_eval` validation and test splits contain enough BOT games for statistically meaningful evaluation (while tracking `%eval` coverage bias between human and BOT games).
-2. **Engineer complementary two-signal features:**
-   - *Timing signal:* Move-time entropy and lag autocorrelation to capture robotic pacing and lack of human complexity adaptation.
-   - *Move-quality signal:* Elo-normalized CPL consistency z-scores (comparing a player-game's post-opening accuracy/blunder stability against the distribution expected for their rating band).
-3. **Ship an inspectable CLI/app:** Provide a clean command-line tool or lightweight app that scores a player-game and **explains why it was flagged**—breaking down the timing vs. CPL contributions, Elo-band context, and notable anomalous moves rather than outputting an opaque probability.
-
-## Methodology & Standards
-
-- **Domain framing:** Move quality and pacing vary strongly with player Elo; conditioning on rating helps distinguish strong human play from engine/BOT play.
-- **Leakage prevention:** Split train/validation/test sets **by `game_id`** (`split_by_game_id` / group-aware splitting) **before** resampling, aggregation, imputers, scalers, encoders, threshold tuning, or fitting so moves from the same game never cross splits.
-- **Pipelines:** Wrap preprocessing and modeling inside `sklearn.pipeline.Pipeline` / `ColumnTransformer` to keep CV folds isolated.
-- **Baseline:** Benchmark all models against a dummy majority-class baseline (`DummyClassifier(strategy="most_frequent")`).
-- **Evaluation:** Report PR-AUC, lift over base rate, per-class precision/recall/F1 alongside macro/weighted averages, and Elo-band error slices (`<1500`, `1500–2000`, `2000–2500`, `2500+`).
-
-## Repository Layout
-
-Data is stored **solely locally** and is not committed to Git, which is why `data/raw/` and `data/processed/` are listed in [`.gitignore`](.gitignore).
+Single games can look unusual by chance. For multi-game lookups (`N = 1–10`), calibrated single-game probabilities are combined via a **damped Bayesian log-odds rollup** (`α = 0.70`, tuned strictly on validation accounts against the train prior `0.0891`):
 
 ```text
-data/raw/         # Read-only raw datasets (local only, gitignored)
-data/processed/   # Derived datasets (local only, gitignored)
-models/           # Saved model artifacts (gitignored)
-notebooks/        # Exploration, ablations, and evaluation (01–06)
-src/              # Reusable data loading and preprocessing modules
-tests/            # pytest checks
+L_acct = logit(prior) + 0.70 * sum(logit(p_i) - logit(prior))
 ```
 
-## Setup & Tests
+### Held-Out Unseen-Account Test Benchmarks (`notebooks/09_v25_rollup_and_maia.ipynb`)
+
+Split: hub-clustered, **zero BOT-username overlap** between train / validation / test (`eval_subset_v25.parquet`: `4,766` games, `333,329` moves, symmetric `100%` `move_uci` coverage across Lichess API and local PGN sources).
+
+| Evaluation | Metric | v2.5 Result | Comparison |
+| --- | --- | ---: | --- |
+| Single-game test (`t* = 0.5934`, all unseen BOTs) | BOT Recall | **83.8%** (`0.8380`) | Precision `87.5%`, F1 `0.8561` |
+| Single-game test (all unseen BOTs) | PR-AUC | **0.9249** | `12.15×` lift vs. Dummy (`0.0761`) |
+| Single-game test (excl. human-mimicry BOTs) | BOT Recall / PR-AUC | **84.4%** / **0.9277** | Precision `87.5%`, F1 `0.8592` |
+| Multi-game rollup (`N = 10`, `α = 0.70`, `R = 200` panels) | BOT Recall @ ≤1% 2500+ FPR | **97.0%** (`0.9699`) | PR-AUC **`0.9638`** (Dummy `0.0170`) |
+| Source-confound audit (Probe B, humans only) | ROC-AUC (API vs. PGN) | **0.4892** | Random = `0.50` (no source leak) |
+
+| Fixed-N Panel Rollup (`α = 0.70`) | BOT Recall @ ≤1% 2500+ FPR | PR-AUC |
+| --- | ---: | ---: |
+| `N = 1` game | `71.7%` | `0.735` |
+| `N = 3` games | `89.3%` | `0.898` |
+| `N = 5` games | `93.3%` | `0.935` |
+| `N = 10` games | **`97.0%`** | **`0.964`** |
+
+| Single-Game Test Elo Band (`t* = 0.5934`) | Player-Games | Human FPR | BOT Precision | BOT Recall |
+| --- | ---: | ---: | ---: | ---: |
+| `<1500` | `403` | `0.27%` | `96.4%` | `90.0%` |
+| `1500–2000` | `1,063` | `0.93%` | `90.0%` | `84.4%` |
+| `2000–2500` | `335` | `1.86%` | `57.1%` | `66.7%` |
+| `2500+` | `65` | `1.64%` | `75.0%` | `75.0%` |
+
+> **Honest Scope:** Trained and evaluated on **Lichess `BOT` vs. human** games with `%eval` and `%clk` tags — **not** selective human cheating (e.g., checking an engine on 1–2 moves in a single game). Flags are explainable screening prompts, never automated proof.
+
+## Run Locally — Streamlit App & CLI
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pytest
+pip install -r requirements.txt      # lean pinned runtime deps (or requirements-dev.txt for notebooks)
+
+# Launch the interactive web app
+streamlit run app.py
+
+# Or run the lightweight CLI (same plain-English explanation in the terminal)
+python -m src.cli --demo bot
+python -m src.cli --demo human2500 --technical
+python -m src.cli --username BattleBornThe1st --max-games 5
+python -m src.cli --pgn path/to/analyzed_game.pgn
+```
+
+Both the web app and CLI support two live input modes (**Lichess username lookup** for 1–10 recent analyzed games with `%eval`/`%clk`, and **paste/upload single- or multi-game PGN**) plus three one-click built-in sample demos reconstructed from the held-out test split (`src/v25_samples.py`).
+
+## Streamlit Community Cloud Deployment Notes
+
+- **`requirements.txt`** is intentionally lean and pinned to exact runtime versions (`streamlit`, `scikit-learn`, `xgboost`, `onnxruntime`, `chess`, `joblib`, `pandas`, `numpy`, `scipy`, `requests`, `pyarrow`, `pytest`) so `joblib` unpickling matches cleanly on Linux Cloud runners. Jupyter/notebook deps live in `requirements-dev.txt` (`-r requirements.txt`).
+- **Model artifact:** [`.gitignore`](.gitignore) includes an exception (`!models/v25_ipr_detector.joblib`) so the 657 KB frozen v2.5 bundle can be committed directly, while `models/v2_ipr_detector.joblib`, `models/*.pkl`, `models/maia/`, and all `data/` files remain gitignored.
+- **On-demand Maia ONNX weights:** On first run in a fresh Cloud container, `src/v25_inference.py` downloads CSSLab's official `maia-{1300,1500,1700,1900}.pb.gz` weights into `models/maia/`, converts them to `.onnx` via pure-NumPy/stdlib `scripts/convert_maia_pb_to_onnx.py`, and caches them inside `@st.cache_resource`. If offline or download fails, the app gracefully notes Maia is unavailable and continues scoring with Clock & Pacing + Accuracy vs. Rating Peers.
+- **Lichess API politeness:** The app sets a clear `User-Agent`, caches lookups for 10 minutes via `@st.cache_data(ttl=600)`, and handles HTTP 429 rate limits, 404s, timeouts, and missing `%eval`/`%clk` annotations with plain-English messages.
+
+Deploy by pointing Streamlit Community Cloud to **`app.py`** on your GitHub repository branch.
+
+## Historical v1 Baseline (`notebooks/06_eval_and_test.ipynb`)
+
+Our earlier v1 baseline (`MAX_GAMES = 25,000`, timing only, no `%eval`) achieved held-out test PR-AUC `0.7543` (`111.2×` lift vs. `0.0068` base rate), BOT precision `0.6104`, recall `0.7015`, and F1 `0.6528` at `t* = 0.8100`. Its key limitation — severe `%eval` BOT scarcity (`1` BOT game in val, `3` in test) — motivated the two-stage `%eval` dataset curation, Elo-normalized IPR/inverse-complexity features, Maia divergence, and damped multi-game rollup in v2.5.
+
+## Repository Layout
+
+```text
+app.py                         # Chess-player-friendly Streamlit web app
+src/v25_inference.py           # Live Lichess/PGN ingestion, Maia on-demand loader & scoring
+src/v25_explainer.py           # Plain-English verdict/signal translator & chess.svg renderer
+src/v25_samples.py             # 3 built-in held-out test-set sample PGN demos
+src/cli.py                     # Minimal CLI (--username, --pgn, --demo)
+src/v25_features.py            # v2.5 signature feature engineering & artifact export
+src/v25_rollup.py              # Damped Bayesian log-odds multi-game account rollup
+src/v2_features.py             # v2 timing + Elo-band IPR features
+src/v2_robustness.py           # Source-confound audits & calibration helpers
+src/fetch_eval_games.py        # Two-stage %eval dataset sourcing & bias audit
+src/data_loader.py             # Streaming .pgn.zst reader
+src/preprocessing.py           # Move-level extraction & game_id splitting
+scripts/                       # Maia weight downloader & pure-NumPy .pb.gz -> .onnx converter
+models/v25_ipr_detector.joblib # Frozen v2.5 bundle (committed via .gitignore exception)
+notebooks/01–09                # EDA, ablations, v2 & v2.5 final evaluation (frozen)
+tests/                         # pytest unit & integration tests
+data/                          # Raw & processed datasets (strictly local, gitignored)
+```
+
+## Running Tests
+
+```bash
+pytest -v
 ```
